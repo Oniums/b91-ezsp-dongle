@@ -1,0 +1,10 @@
+B91 EZSP Dongle
+
+The following files are derived from Telink Zigbee SDK V3.7.2.0:
+firmware/app_cfg.h, firmware/sampleGateway.c, firmware/sampleGatewayEpCfg.c,
+firmware/zb_appCb.c, firmware/bdb.c, firmware/zdp.c, firmware/usbcdc.c,
+firmware/app_ui.c and firmware/zcl_sampleGatewayCb.c.
+
+These files retain their Telink copyright and license notices. The project
+uses the SDK separately at build time. See the SDK's license_list.txt for
+its individual components.

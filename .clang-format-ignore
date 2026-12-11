@@ -1,0 +1,10 @@
+# Telink SDK derivatives retain upstream layout.
+firmware/app_cfg.h
+firmware/bdb.c
+firmware/sampleGateway.c
+firmware/sampleGatewayEpCfg.c
+firmware/usbcdc.c
+firmware/zb_appCb.c
+firmware/zdp.c
+firmware/app_ui.c
+firmware/zcl_sampleGatewayCb.c
