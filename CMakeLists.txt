@@ -56,7 +56,7 @@ target_compile_options(${image} PRIVATE ${cpu} -O2 -ffunction-sections -fdata-se
     -fomit-frame-pointer -fno-strict-aliasing $<$<COMPILE_LANGUAGE:C>:-std=gnu99>)
 set(linker "${S}/platform/boot/b91/boot_b91.link")
 set_property(TARGET ${image} APPEND PROPERTY LINK_DEPENDS "${linker}")
-target_link_options(${image} PRIVATE ${cpu} -Wl,--wrap=rf_startEDScan,--wrap=rf_stopEDScan -fuse-ld=bfd -nostartfiles "-T${linker}" -Wl,--gc-sections "-Wl,-Map,${image}.map")
+target_link_options(${image} PRIVATE ${cpu} -Wl,--wrap=rf_startEDScan,--wrap=rf_stopEDScan,--wrap=generateIEEEAddr -fuse-ld=bfd -nostartfiles "-T${linker}" -Wl,--gc-sections "-Wl,-Map,${image}.map")
 target_link_libraries(${image} PRIVATE -Wl,--start-group "${tc_archive}"
     "${S}/platform/lib/libdrivers_b91.a" "${S}/platform/riscv/libfirmware_encrypt.a" -Wl,--end-group)
 # The vendor postprocessor updates the image length and appends the firmware check.

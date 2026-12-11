@@ -22,7 +22,7 @@ const transport = {
         ezsp.setProtocolVersion(13);
         const [versionStatus, version] = await ezsp.ezspGetVersionStruct();
         assert.equal(versionStatus, 0);
-        assert.equal(version.build, 3);
+        assert.equal(version.build, 4);
         for (let i = 0; i < 12; i++) {
             const data = Array.from({length: 90}, (_, j) => (i * 11 + j) & 255);
             assert.deepEqual(Array.from(await ezsp.ezspEcho(Buffer.from(data))), data);

@@ -12,11 +12,15 @@ static u32 ticks;
 #include "radio.c"
 zb_info_t g_zbInfo;
 ss_info_base_t ss_ib;
+void __real_generateIEEEAddr(void)
+{
+    memcpy(NIB_IEEE_ADDRESS(), "B91MODEL", 8);
+}
 void sim_init(void)
 {
     NWK_NIB().stackProfile = 2;
     ss_ib.securityLevel = 5;
-    memcpy(NIB_IEEE_ADDRESS(), "B91MODEL", 8);
+    __wrap_generateIEEEAddr();
     radio_ready(true);
 }
 u32 zb_apsChannelMaskGet(void)
@@ -189,6 +193,7 @@ static void edStep(void)
 }
 void zb_reset(void)
 {
+    __wrap_generateIEEEAddr();
     memset(&ss_ib, 0, sizeof(ss_ib));
     ss_ib.securityLevel = 5;
 }
@@ -411,8 +416,16 @@ int sim_power_cycle(void)
     memset(&g_zbInfo, 0, sizeof(g_zbInfo));
     memset(&ss_ib, 0, sizeof(ss_ib));
     memset(&network, 0, sizeof(network));
-    if (nv_flashReadNew(1, NV_MODULE_ZB_INFO, NV_ITEM_ZB_INFO, sizeof(g_zbInfo), (u8 *)&g_zbInfo)
-        || nv_flashReadNew(1, NV_MODULE_APS, NV_ITEM_APS_SSIB, sizeof(ss_ib), (u8 *)&ss_ib))
+    memset(restored_ieee, 0, sizeof(restored_ieee));
+    nv_sts_t info = nv_flashReadNew(1, NV_MODULE_ZB_INFO, NV_ITEM_ZB_INFO, sizeof(g_zbInfo), (u8 *)&g_zbInfo);
+    nv_sts_t security = nv_flashReadNew(1, NV_MODULE_APS, NV_ITEM_APS_SSIB, sizeof(ss_ib), (u8 *)&ss_ib);
+    if (info == NV_ITEM_NOT_FOUND && security == NV_ITEM_NOT_FOUND)
+    {
+        g_bdbAttrs.nodeIsOnANetwork = false;
+        sim_init();
+        return ready;
+    }
+    if (info != NV_SUCC || security != NV_SUCC)
     {
         return 0;
     }

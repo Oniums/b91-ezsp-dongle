@@ -41,11 +41,15 @@ enum EzspRadioCommand
     SET_INITIAL_SECURITY_STATE = 0x68,
     GET_VALUE = 0xaa,
     SET_VALUE = 0xab,
+    GET_TOKEN_DATA = 0x102,
+    SET_TOKEN_DATA = 0x103,
 };
 
 enum
 {
     EMBER_BAD_ARGUMENT = 2,
+    EMBER_FLASH_WRITE_FAILED = 0x47,
+    EMBER_INDEX_OUT_OF_RANGE = 0xb1,
     EMBER_INVALID_CALL = 0x70,
     EMBER_NOT_JOINED = 0x93
 };
@@ -122,10 +126,77 @@ enum
 {
     NETWORK_TOKEN = 0x42,
     BOOT_TOKEN = 0x43,
+    RESTORED_IEEE_TOKEN = 0x44,
+    EZSP_RESTORED_EUI64 = 0xe12a, /* CREATOR_STACK_RESTORED_EUI64 (NCP) */
     EZSP_BOOT_TOKEN = 0x1e263
 };
 static bool boot_counted;
 static u32 boot_count;
+
+static addrExt_t restored_ieee;
+static const addrExt_t unset_ieee = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+static const addrExt_t zero_ieee = {0};
+
+static bool loadRestoredIeee(void)
+{
+    nv_sts_t status = nv_flashReadNew(1, NV_MODULE_APP, RESTORED_IEEE_TOKEN, sizeof(restored_ieee), restored_ieee);
+    if (status == NV_ITEM_NOT_FOUND)
+    {
+        memcpy(restored_ieee, unset_ieee, sizeof(restored_ieee));
+        return true;
+    }
+    if (status != NV_SUCC || !memcmp(restored_ieee, zero_ieee, sizeof(restored_ieee)))
+    {
+        return false;
+    }
+    if (memcmp(restored_ieee, unset_ieee, sizeof(restored_ieee)))
+    {
+        memcpy(NIB_IEEE_ADDRESS(), restored_ieee, sizeof(restored_ieee));
+    }
+    return true;
+}
+
+/* 新网的 MAC 初始化会重新装载板上地址；已有网络则从 PIB 快照启动，在 radio_ready 再应用 token。 */
+void __real_generateIEEEAddr(void);
+void __wrap_generateIEEEAddr(void)
+{
+    __real_generateIEEEAddr();
+    loadRestoredIeee();
+}
+
+static u8 writeRestoredIeee(const u8 *ieee)
+{
+    if (!ready)
+    {
+        return EMBER_INVALID_CALL;
+    }
+    if (!memcmp(restored_ieee, ieee, sizeof(restored_ieee)))
+    {
+        return 0;
+    }
+    if (forming || g_bdbAttrs.nodeIsOnANetwork)
+    {
+        return EMBER_INVALID_CALL;
+    }
+    if (!memcmp(ieee, zero_ieee, sizeof(restored_ieee)))
+    {
+        return EMBER_BAD_ARGUMENT;
+    }
+    if (nv_flashWriteNew(1, NV_MODULE_APP, RESTORED_IEEE_TOKEN, sizeof(restored_ieee), (u8 *)ieee) != NV_SUCC)
+    {
+        return EMBER_FLASH_WRITE_FAILED;
+    }
+    memcpy(restored_ieee, ieee, sizeof(restored_ieee));
+    if (!memcmp(ieee, unset_ieee, sizeof(restored_ieee)))
+    {
+        __real_generateIEEEAddr();
+    }
+    else
+    {
+        memcpy(NIB_IEEE_ADDRESS(), ieee, sizeof(restored_ieee));
+    }
+    return 0;
+}
 
 static bool saveBootCount(u32 value)
 {
@@ -189,7 +260,7 @@ static void enableJoinKeyTransport(void)
 
 void radio_ready(bool initialized)
 {
-    ready = initialized;
+    ready = initialized && loadRestoredIeee();
     if (!ready)
     {
         return;
@@ -692,26 +763,59 @@ int radio_command(u16 id, const u8 *p, unsigned n, u8 *out)
     bool up = ready && g_bdbAttrs.nodeIsOnANetwork;
     switch (id)
     {
-    case 0x102:
-    { /* getTokenData: 32-bit NVM3 ID, array index, LVBytes32 response */
-        if (n != 8)
+    case GET_TOKEN_DATA:
+    case SET_TOKEN_DATA:
+    {
+        bool write = id == SET_TOKEN_DATA;
+        if (write ? n < 12 : n != 8)
         {
             return RADIO_BAD_LENGTH;
         }
         u32 key;
         u32 index;
+        u32 size;
         memcpy(&key, p, 4);
         memcpy(&index, p + 4, 4);
-        if (key != EZSP_BOOT_TOKEN || index || !boot_counted)
+        if (write)
         {
-            out[0] = 0xb1;
+            memcpy(&size, p + 8, 4);
+            if (size != n - 12)
+            {
+                return RADIO_BAD_LENGTH;
+            }
+        }
+        out[0] = EMBER_INDEX_OUT_OF_RANGE;
+        if (index)
+        {
             return 1;
         }
-        const u32 size = sizeof(boot_count);
+        if (key == EZSP_RESTORED_EUI64)
+        {
+            if (write)
+            {
+                out[0] = size == sizeof(restored_ieee) ? writeRestoredIeee(p + 12) : EMBER_BAD_ARGUMENT;
+                return 1;
+            }
+            if (!ready)
+            {
+                out[0] = EMBER_INVALID_CALL;
+                return 1;
+            }
+            size = sizeof(restored_ieee);
+            memcpy(out + 5, restored_ieee, size);
+        }
+        else if (key == EZSP_BOOT_TOKEN && !write && boot_counted)
+        {
+            size = sizeof(boot_count);
+            memcpy(out + 5, &boot_count, size);
+        }
+        else
+        {
+            return 1;
+        }
         out[0] = 0;
         memcpy(out + 1, &size, 4);
-        memcpy(out + 5, &boot_count, 4);
-        return 9;
+        return 5 + size;
     }
     case ADD_ENDPOINT:
         out[0] = addEndpoint(p, n);
@@ -1257,6 +1361,24 @@ int radio_command(u16 id, const u8 *p, unsigned n, u8 *out)
             || (!leave && !p[0] && nv_resetModule(NV_MODULE_NWK_FRAME_COUNT) != NV_SUCC))
         {
             return RADIO_INVALID_CALL;
+        }
+        /* Leave 清除网络状态但保留协调器身份；显式工厂复位回到板上原地址。 */
+        if (memcmp(restored_ieee, unset_ieee, sizeof(restored_ieee)))
+        {
+            if (leave)
+            {
+                if (nv_flashWriteNew(1, NV_MODULE_APP, RESTORED_IEEE_TOKEN, sizeof(restored_ieee), restored_ieee)
+                    != NV_SUCC)
+                {
+                    ready = false;
+                    return RADIO_INVALID_CALL;
+                }
+            }
+            else
+            {
+                memcpy(restored_ieee, unset_ieee, sizeof(restored_ieee));
+                __real_generateIEEEAddr();
+            }
         }
         if (!saveBootCount(leave || p[1] ? boot_count : 0))
         {

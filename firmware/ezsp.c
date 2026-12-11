@@ -89,7 +89,7 @@ void ezsp_command(const uint8_t *frame, unsigned length)
     else if (id == 0xaa && n == 1 && p[0] == 0x11)
     {
         /* Own pre-release build number; do not claim a Silicon Labs stack release. */
-        const uint8_t version[] = {0, 7, 3, 0, 0, 2, 0, 0, 0};
+        const uint8_t version[] = {0, 7, 4, 0, 0, 2, 0, 0, 0};
         memcpy(out, version, sizeof(version));
         size = sizeof(version);
     }

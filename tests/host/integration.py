@@ -3,8 +3,73 @@
 import asyncio
 import os
 import signal
+from dataclasses import replace
+
+import zigpy.types as t
 from bellows.zigbee.application import ControllerApplication
 from zigpy.exceptions import NetworkNotFormed
+
+
+async def check_address_restore(app):
+    (factory,) = await app._ezsp.getEui64()
+    backup = await app.backups.create_backup(load_devices=False)
+
+    # Exercise the same preflight and restore entry points as ZHA radio migration.
+    for ieee in (
+        t.EUI64.convert("02:00:00:00:00:00:ca:01"),
+        t.EUI64.convert("02:00:00:00:00:00:ca:02"),
+    ):
+        restored = replace(
+            backup,
+            node_info=backup.node_info.replace(ieee=ieee),
+            network_info=backup.network_info.replace(
+                tc_link_key=backup.network_info.tc_link_key.replace(partner_ieee=ieee)
+            ),
+        )
+        assert await app.can_write_network_settings(
+            network_info=restored.network_info, node_info=restored.node_info
+        )
+        await app.backups.restore_backup(restored)
+        assert app.state.node_info.ieee == ieee
+        assert app.state.network_info.tc_link_key.partner_ieee == ieee
+        assert app.state.network_info.pan_id == backup.network_info.pan_id
+        assert app.state.network_info.network_key.key == backup.network_info.network_key.key
+        assert (
+            app.state.network_info.network_key.tx_counter
+            >= backup.network_info.network_key.tx_counter + 10000
+        )
+        backup = await app.backups.create_backup(load_devices=False)
+
+    await app.disconnect()
+    os.kill(int(os.environ["TEST_RADIO_PID"]), signal.SIGUSR1)
+    await asyncio.sleep(0.1)
+    await app.connect()
+    await app.start_network()
+    assert (await app._ezsp.getEui64())[0] == ieee
+    token_id = 0xE12A
+    token = await app._ezsp.getTokenData(token=token_id, index=0)
+    assert token.status == 0 and bytes(token.value) == ieee.serialize()
+    for index, data in ((1, factory.serialize()), (0, b"short"), (0, factory.serialize())):
+        (status,) = await app._ezsp.setTokenData(token=token_id, index=index, token_data=data)
+        assert status != 0
+    assert (await app._ezsp.getEui64())[0] == ieee
+    await app._ezsp.leaveNetwork()
+    await app.disconnect()
+    os.kill(int(os.environ["TEST_RADIO_PID"]), signal.SIGUSR1)
+    await asyncio.sleep(0.1)
+    await app.connect()
+    assert (await app._ezsp.getEui64())[0] == ieee
+    await app._ezsp.reset_custom_eui64()
+    assert (await app._ezsp.getEui64())[0] == factory
+    await app._ezsp.write_custom_eui64(ieee)
+    assert (await app._ezsp.getEui64())[0] == ieee
+    await app.reset_network_info()
+    assert (await app._ezsp.getEui64())[0] == factory
+    assert bytes((await app._ezsp.getTokenData(token=token_id, index=0)).value) == b"\xff" * 8
+    print(
+        "bellows restored two coordinator identities, power-cycled and recovered the factory IEEE",
+        flush=True,
+    )
 
 
 async def main():
@@ -80,6 +145,7 @@ async def main():
             pan == app.state.network_info.pan_id and key == app.state.network_info.network_key.key
         )
         print("bellows formed, scanned, resumed and read coordinator backup", flush=True)
+        await check_address_restore(app)
     finally:
         await app.disconnect()
 
