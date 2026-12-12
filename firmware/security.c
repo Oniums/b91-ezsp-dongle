@@ -12,6 +12,7 @@
 
 /* 项目接口 */
 #include "security.h"
+#include "panel.h"
 #include "ezsp.h"
 
 enum
@@ -24,6 +25,10 @@ enum
 static u8 root[16];
 static bool have_root;
 static u8 decision = DENY;
+static bool distribution_queued;
+static u8 distributed_sequence;
+static bool switch_pending;
+static u32 switch_started;
 
 void tc_policy(u8 value)
 {
@@ -35,6 +40,7 @@ void tc_forget(void)
 {
     memset(root, 0, sizeof(root));
     have_root = false;
+    distribution_queued = switch_pending = false;
     tc_policy(DENY);
 }
 
@@ -79,6 +85,106 @@ u8 tc_initial(const u8 *p)
     memcpy(root, p + 2, sizeof(root));
     have_root = true;
     tc_policy(decision);
+    return 0;
+}
+
+/* SDK 的常规 TC 更新入口自带切换定时器。EZSP 由主机分别发起分发和切换。 */
+static ss_material_set_t *nextMaterial(void)
+{
+    return &ss_ib.nwkSecurMaterialSet[ss_ib.activeSecureMaterialIndex ^ 1];
+}
+
+bool tc_next_key(void)
+{
+    if (!g_bdbAttrs.nodeIsOnANetwork || ss_ib.activeSecureMaterialIndex > 1)
+    {
+        return false;
+    }
+    const ss_material_set_t *next = nextMaterial();
+    const u8 empty[16] = {0};
+    return next->keySeqNum == (u8)(ss_ib.activeKeySeqNum + 1) && next->keyType == SS_STANDARD_NETWORK_KEY
+           && memcmp(next->key, empty, sizeof(empty));
+}
+
+u8 tc_distribute_key(const u8 *key)
+{
+    if (!g_bdbAttrs.nodeIsOnANetwork || ss_ib.activeSecureMaterialIndex > 1)
+    {
+        return 0x70;
+    }
+    if (switch_pending && distributed_sequence == (u8)(ss_ib.activeKeySeqNum + 1)
+        && radioMillis() - switch_started < 60000u)
+    {
+        return 0x70;
+    }
+    switch_pending = false;
+    ss_material_set_t *next = nextMaterial();
+    const u8 empty[16] = {0};
+    ss_apsmeTransportKeyReq_t req = {0};
+    req.keyType = SS_STANDARD_NETWORK_KEY;
+    req.nwkSecurity = 1;
+    req.keySeqNum = ss_ib.activeKeySeqNum + 1;
+    if (tc_next_key())
+    {
+        if (memcmp(key, empty, 16) && memcmp(key, next->key, 16))
+        {
+            return 0x70;
+        }
+        memcpy(req.key, next->key, 16);
+    }
+    else
+    {
+        if (memcmp(key, empty, 16))
+        {
+            memcpy(req.key, key, 16);
+        }
+        else
+        {
+            drv_generateRandomData(req.key, 16);
+        }
+        if (!memcmp(req.key, empty, 16)
+            || !memcmp(req.key, ss_ib.nwkSecurMaterialSet[ss_ib.activeSecureMaterialIndex].key, 16))
+        {
+            return 2;
+        }
+        memcpy(next->key, req.key, 16);
+        next->keyType = req.keyType;
+        next->keySeqNum = req.keySeqNum;
+        /* 先持久化，USB 中断或排队失败后可重发同一个待切换密钥。 */
+    }
+    zdo_ssInfoSaveToFlash();
+    ss_info_base_t saved;
+    if (nv_flashReadNew(1, NV_MODULE_APS, NV_ITEM_APS_SSIB, sizeof(saved), (u8 *)&saved) != NV_SUCC
+        || memcmp(&saved.nwkSecurMaterialSet[ss_ib.activeSecureMaterialIndex ^ 1], next, sizeof(*next)))
+    {
+        return 0x47;
+    }
+    if (zb_apsmeTransportKeyReq(&req))
+    {
+        return 0x18;
+    }
+    distribution_queued = true;
+    distributed_sequence = req.keySeqNum;
+    return 0;
+}
+
+u8 tc_switch_key(void)
+{
+    if (!tc_next_key() || !distribution_queued || distributed_sequence != nextMaterial()->keySeqNum)
+    {
+        return 0x70;
+    }
+    ss_apsmeSwitchKeyReq_t req;
+    memset(req.dstAddr, 0xff, sizeof(req.dstAddr));
+    req.keySeqNum = nextMaterial()->keySeqNum;
+    /* SDK 在 APS 确认中切换本机密钥和计数器。 */
+    if (zb_apsmeSwitchKeyReq(&req))
+    {
+        return 0x18;
+    }
+    distribution_queued = false;
+    switch_pending = true;
+    switch_started = radioMillis();
     return 0;
 }
 

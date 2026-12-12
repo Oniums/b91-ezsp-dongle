@@ -12,6 +12,14 @@
 #include "tl_common.h"
 #include "zb_api.h"
 
+/** @return SDK 的备用密钥是否对应下一个序号。 */
+bool tc_next_key(void);
+/** @param[in] key 主机指定的 16 字节新密钥，全零表示由协调器生成。
+ * @return EZSP 栈状态。 */
+u8 tc_distribute_key(const u8 *key);
+/** @return 广播已分发密钥的切换请求后的 EZSP 栈状态。 */
+u8 tc_switch_key(void);
+
 /**
  * 配置 Trust Center 对链路密钥请求的处理方式.
  *

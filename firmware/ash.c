@@ -18,14 +18,17 @@ enum
     ESC = 0x7d,
     CANCEL = 0x1a,
     SUBSTITUTE = 0x18,
-    QUEUE_SIZE = 12
+    CALLBACK_SLOTS = 20
 };
 struct AshPacket
 {
     unsigned length;
     uint8_t bytes[ASH_MTU];
 };
-static struct AshPacket queue[QUEUE_SIZE];
+static struct AshPacket callbacks[CALLBACK_SLOTS];
+static struct AshPacket response;
+static bool response_queued;
+static bool sending_response;
 static unsigned first;
 static unsigned count;
 static uint8_t rx[ASH_MTU + 3];
@@ -102,13 +105,16 @@ static bool frame(uint8_t ctrl, const uint8_t *p, unsigned n)
 
 static void transmit(bool retry)
 {
-    if (!connected || !count || (!retry && remote_busy))
+    if (!connected || (!response_queued && !count) || (!retry && remote_busy))
     {
         return;
     }
-    struct AshPacket *packet = &queue[first];
+    /* 重发必须使用原帧，即便期间有新的同步应答到达。 */
+    bool use_response = retry ? sending_response : response_queued;
+    struct AshPacket *packet = use_response ? &response : &callbacks[first];
     if (frame((next_tx << 4) | (retry ? 8 : 0) | next_rx, packet->bytes, packet->length))
     {
+        sending_response = use_response;
         pending = true;
         last_tx = now;
         if (retry)
@@ -118,17 +124,30 @@ static void transmit(bool retry)
     }
 }
 
-bool ash_send(const uint8_t *data, unsigned length)
+bool ashCallbackQueueFull(void)
 {
-    if (!connected || !length || length > ASH_MTU || count == QUEUE_SIZE)
+    return count == CALLBACK_SLOTS;
+}
+
+bool ash_send(const uint8_t *data, unsigned length, bool callback)
+{
+    if (!connected || !length || length > ASH_MTU || (callback ? ashCallbackQueueFull() : response_queued))
     {
         return false;
     }
-    struct AshPacket *packet = &queue[(first + count) % QUEUE_SIZE];
+    struct AshPacket *packet = &response;
+    if (callback)
+    {
+        packet = &callbacks[(first + count) % CALLBACK_SLOTS];
+        count++;
+    }
+    else
+    {
+        response_queued = true;
+    }
     memcpy(packet->bytes, data, length);
     whiten(packet->bytes, length);
     packet->length = length;
-    count++;
     if (!pending)
     {
         transmit(false);
@@ -159,6 +178,7 @@ void ash_poll(uint32_t now_ms)
             if (frame(0xc2, error, sizeof(error)))
             {
                 connected = false;
+                ezsp_reset();
             }
         }
     }
@@ -191,7 +211,7 @@ static void process(void)
     if (ctrl == 0xc0 && used == 3)
     {
         first = count = head = tail = retries = next_rx = next_tx = 0;
-        pending = remote_busy = false;
+        pending = remote_busy = response_queued = sending_response = false;
         connected = true;
         ezsp_reset();
         put(CANCEL);
@@ -216,8 +236,15 @@ static void process(void)
         {
             return;
         }
-        first = (first + 1) % QUEUE_SIZE;
-        count--;
+        if (sending_response)
+        {
+            response_queued = false;
+        }
+        else
+        {
+            first = (first + 1) % CALLBACK_SLOTS;
+            count--;
+        }
         next_tx = ack;
         retries = 0;
         pending = false;
@@ -231,7 +258,7 @@ static void process(void)
             transmit(true);
         }
     }
-    else if ((ctrl >> 4) == next_rx && count < QUEUE_SIZE)
+    else if ((ctrl >> 4) == next_rx && !response_queued)
     {
         next_rx = (next_rx + 1) & 7;
         frame(0x80 | next_rx, 0, 0);

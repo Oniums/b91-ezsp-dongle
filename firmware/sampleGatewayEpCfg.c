@@ -41,7 +41,7 @@
 #define ZCL_BASIC_MFG_NAME    {6,'T','E','L','I','N','K'}
 #endif
 #ifndef ZCL_BASIC_MODEL_ID
-#define ZCL_BASIC_MODEL_ID    {10,'B','9','1','-','Z','i','G','a','t','e'}
+#define ZCL_BASIC_MODEL_ID    {8,'B','9','1','-','E','Z','S','P'}
 #endif
 
 
@@ -176,7 +176,7 @@ zcl_basicAttr_t g_zcl_basicAttrs = {
     .hwVersion    = 0x00,
     .manuName     = ZCL_BASIC_MFG_NAME,
     .modelId      = ZCL_BASIC_MODEL_ID,
-    .powerSource  = POWER_SOURCE_MAINS_1_PHASE,
+    .powerSource  = POWER_SOURCE_DC,
     .deviceEnable = TRUE,
 };
 

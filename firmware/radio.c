@@ -8,12 +8,18 @@
 /* Telink SDK */
 #include "tl_common.h"
 #include "zb_api.h"
+#include "zcl_include.h"
+#include "sampleGateway.h"
 #include "bdb.h"
 #include "drivers/usb/usb_common.h"
 #include "zbhci.h"
 
 /* 项目接口 */
 #include "radio.h"
+#include "panel.h"
+#include "update.h"
+#include "interpan.h"
+#include "gp_host.h"
 #include "ezsp.h"
 #include "security.h"
 
@@ -61,6 +67,40 @@ static void localPoll(void);
 static void localReset(void);
 static u8 stack_event;
 static u32 millis;
+enum
+{
+    ACTIVITY_MS = 120
+};
+static u8 rx_remaining;
+static u8 tx_remaining;
+
+uint32_t radioMillis(void)
+{
+    return millis;
+}
+
+uint8_t radioPanelState(void)
+{
+    u8 flags = ezspSessionActive() ? PANEL_HOST : 0;
+    if (ready && network_owned && g_bdbAttrs.nodeIsOnANetwork)
+    {
+        flags |= PANEL_NETWORK;
+        if (zb_getMacAssocPermit())
+        {
+            flags |= PANEL_PERMIT;
+        }
+    }
+    if (rx_remaining)
+    {
+        flags |= PANEL_RX;
+    }
+    if (tx_remaining)
+    {
+        flags |= PANEL_TX;
+    }
+    return flags;
+}
+
 static struct
 {
     u32 last;
@@ -128,6 +168,7 @@ enum
     BOOT_TOKEN = 0x43,
     RESTORED_IEEE_TOKEN = 0x44,
     EZSP_RESTORED_EUI64 = 0xe12a, /* CREATOR_STACK_RESTORED_EUI64 (NCP) */
+    EZSP_CHILD_TOKEN = 0x10580,
     EZSP_BOOT_TOKEN = 0x1e263
 };
 static bool boot_counted;
@@ -245,6 +286,7 @@ static struct ApsTransfer
     u8 aps[11];
     u8 tag;
     u16 dst;
+    u32 confirm_deadline;
     u32 extend_until;
     bool extend;
     bool confirmed;
@@ -298,6 +340,8 @@ void usb_cdc_init(void)
 
 void radio_session_reset(void)
 {
+    interpanRestore();
+    updateDisconnect();
     if (ready)
     {
         if (g_bdbAttrs.nodeIsOnANetwork)
@@ -326,6 +370,10 @@ void radio_clock_poll(void)
     u32 elapsed = (clock_time() - previous) / ticks_ms;
     previous += elapsed * ticks_ms;
     millis += elapsed;
+    rx_remaining = elapsed >= rx_remaining ? 0 : rx_remaining - elapsed;
+    tx_remaining = elapsed >= tx_remaining ? 0 : tx_remaining - elapsed;
+    interpanPoll(millis);
+    updatePoll(millis);
     ash_poll(millis);
     localPoll();
     radio_scan_poll(millis);
@@ -333,6 +381,12 @@ void radio_clock_poll(void)
     for (unsigned i = 0; i < sizeof(transfers) / sizeof(*transfers); i++)
     {
         struct ApsTransfer *tx = transfers + i;
+        /* SDK 异常漏确认时也必须归还主机的消息标签；正常休眠轮询留足重试时间。 */
+        if (tx->used && !tx->confirmed && (s32)(millis - tx->confirm_deadline) >= 0)
+        {
+            tx->status = 0x66; /* EMBER_DELIVERY_FAILED */
+            tx->confirmed = true;
+        }
         if (tx->used && tx->confirmed)
         {
             if (sendConfirmation(tx))
@@ -372,7 +426,12 @@ void radio_clock_poll(void)
 static bool emitIndication(const aps_data_ind_t *ind, const u8 *data, unsigned len)
 {
     u8 event[ASH_MTU - 5] = {0};
-    if (len > sizeof(event) - 19 || ind->src_addr_mode != APS_SHORT_SRCADDR_WITHEP)
+    /* bellows 会按声明的长度解码回调；残缺的 ZCL 帧不能交给主机。 */
+    if (len > sizeof(event) - 19)
+    {
+        return false;
+    }
+    if (ind->src_addr_mode != APS_SHORT_SRCADDR_WITHEP)
     {
         return false;
     }
@@ -402,14 +461,32 @@ static bool emitIndication(const aps_data_ind_t *ind, const u8 *data, unsigned l
 
 void radio_indication(const aps_data_ind_t *ind, const u8 *data, unsigned len)
 {
-    emitIndication(ind, data, len);
+    rx_remaining = ACTIVITY_MS;
+    if (!emitIndication(ind, data, len))
+    {
+        ezspCallbackLost();
+    }
 }
 
 void radio_receive(void *arg)
 {
     apsdeDataInd_t *ind = arg;
+    bool gp_management = ind->indInfo.profile_id == 0xa1e0 && ind->indInfo.cluster_id == 0x21
+                         && ind->indInfo.dst_ep == 242 && ind->asduLen >= 3 && (ind->asdu[0] & 0x0f) == 9;
+    if (gp_management && !(ind->indInfo.security_status & (SECURITY_IN_NWKLAYER | SECURITY_IN_APSLAYER)))
+    {
+        ev_buf_free(arg);
+        return;
+    }
     radio_indication(&ind->indInfo, ind->asdu, ind->asduLen);
-    ev_buf_free(arg);
+    if (gp_management && ind->indInfo.src_short_addr != NIB_NETWORK_ADDRESS())
+    {
+        zcl_rx_handler(arg);
+    }
+    else
+    {
+        ev_buf_free(arg);
+    }
 }
 
 /* APS loopback on EP0 is stack-dependent. Use the registered AF descriptors
@@ -567,12 +644,18 @@ static int sendAps(u16 id, const u8 *p, unsigned n, u8 *out)
             out[0] = 0x18;
             return 2;
         }
+        if (aps[4] == 242)
+        {
+            gpHostRequest(&dest, cluster, p + payload_at, n - payload_at);
+        }
+        tx_remaining = ACTIVITY_MS;
         tx->used = true;
         tx->confirmed = false;
         tx->type = group ? 3 : broadcast ? 6 : 0;
         tx->dst = dest.dstAddr.shortAddr;
         tx->extend = !group && !broadcast && peer_extended(tx->dst);
         tx->extend_until = millis + 7680;
+        tx->confirm_deadline = millis + 60000u;
         memcpy(tx->aps, aps, 11);
         tx->aps[10] = sequence;
         tx->tag = p[payload_at - 2];
@@ -763,6 +846,19 @@ int radio_command(u16 id, const u8 *p, unsigned n, u8 *out)
     bool up = ready && g_bdbAttrs.nodeIsOnANetwork;
     switch (id)
     {
+    case 0xb9:
+        if (n != 1)
+        {
+            return RADIO_BAD_LENGTH;
+        }
+        out[0] = up && network_owned ? interpanChannel(*p) : EMBER_INVALID_CALL;
+        return 1;
+    case 0x51:
+    case 0x96:
+        out[0] = up && network_owned ? interpanSend(p, n, id == 0x51) : EMBER_INVALID_CALL;
+        return 1;
+    case 0x47: /* customFrame, B91 USB updater */
+        return updateCommand(p, n, out);
     case GET_TOKEN_DATA:
     case SET_TOKEN_DATA:
     {
@@ -785,11 +881,25 @@ int radio_command(u16 id, const u8 *p, unsigned n, u8 *out)
             }
         }
         out[0] = EMBER_INDEX_OUT_OF_RANGE;
-        if (index)
+        if (key == EZSP_CHILD_TOKEN && !write && ready && index < NWK_NIB().maxChildren)
+        {
+            nwk_childTableInfo_t page;
+            tl_childNodesListGet(index, &page);
+            if (page.info.status || !page.info.childNodesNum || !nwk_neTblGetByShortAddr(page.list[0].nwkAddr))
+            {
+                return 1;
+            }
+            /* bellows 读取 NV3 子表确认恢复成功；从同一份 Telink 子表导出有效条目。 */
+            size = 11;
+            memcpy(out + 5, page.list[0].extAddr, 8);
+            put16(out + 13, page.list[0].nwkAddr);
+            out[15] = 0x80;
+        }
+        else if (index)
         {
             return 1;
         }
-        if (key == EZSP_RESTORED_EUI64)
+        else if (key == EZSP_RESTORED_EUI64)
         {
             if (write)
             {
@@ -835,13 +945,31 @@ int radio_command(u16 id, const u8 *p, unsigned n, u8 *out)
         out[1] = 2;
         put16(out + 2, out[0] ? 0 : 1);
         return 4;
-    case GET_MFG_TOKEN: /* Manufacturing string tokens have a length-prefixed response. */
+    case GET_MFG_TOKEN:
+    {
+        enum
+        {
+            MFG_STRING = 0x01,
+            MFG_BOARD_NAME = 0x02,
+            TOKEN_TEXT_SIZE = 16
+        };
         if (n != 1)
         {
             return RADIO_BAD_LENGTH;
         }
-        out[0] = 0;
-        return 1;
+        if (p[0] != MFG_STRING && p[0] != MFG_BOARD_NAME)
+        {
+            out[0] = 0;
+            return 1;
+        }
+        /* ZCL 字符串首字节为文本长度，EZSP 制造信息使用 16 字节定宽文本。 */
+        const u8 *text = p[0] == MFG_STRING ? g_zcl_basicAttrs.manuName : g_zcl_basicAttrs.modelId;
+        unsigned length = text[0] < TOKEN_TEXT_SIZE ? text[0] : TOKEN_TEXT_SIZE;
+        out[0] = TOKEN_TEXT_SIZE;
+        memset(out + 1, 0, TOKEN_TEXT_SIZE);
+        memcpy(out + 1, text + 1, length);
+        return 1 + TOKEN_TEXT_SIZE;
+    }
     case SET_MANUFACTURER_CODE:
         if (n != 2)
         {
@@ -1063,6 +1191,20 @@ int radio_command(u16 id, const u8 *p, unsigned n, u8 *out)
         memset(out, 0, 20);
         out[16] = get16(p + 2) || p[12] || (p[13] & ~1u) ? 0x21 : tc_export(p[0], p[1], out);
         return 20;
+    case 0x73:
+        if (n != 16)
+        {
+            return RADIO_BAD_LENGTH;
+        }
+        out[0] = ready && network_owned ? tc_distribute_key(p) : EMBER_INVALID_CALL;
+        return 1;
+    case 0x74:
+        if (n)
+        {
+            return RADIO_BAD_LENGTH;
+        }
+        out[0] = ready && network_owned ? tc_switch_key() : EMBER_INVALID_CALL;
+        return 1;
     case 0x116: /* getNetworkKeyInfo */
         if (n)
         {
@@ -1072,7 +1214,12 @@ int radio_command(u16 id, const u8 *p, unsigned n, u8 *out)
         if (up)
         {
             out[4] = 1;
+            out[5] = tc_next_key();
             out[6] = ss_ib.activeKeySeqNum;
+            if (out[5])
+            {
+                out[7] = out[6] + 1;
+            }
             u32 counter = ss_outgoingFrameCntGet();
             memcpy(out + 8, &counter, 4);
         }
@@ -1188,6 +1335,87 @@ int radio_command(u16 id, const u8 *p, unsigned n, u8 *out)
             memcpy(out, &delta, 4);
         }
         return 4;
+    case 0xa8: /* removeDevice */
+    {
+        if (n != 18)
+        {
+            return RADIO_BAD_LENGTH;
+        }
+        if (!up || get16(p) >= 0xfff8)
+        {
+            out[0] = EMBER_INVALID_CALL;
+            return 1;
+        }
+        ss_apsmeRemoveDeviceReq_t req;
+        memcpy(req.parentAddr, p + 2, 8);
+        memcpy(req.targetExtAddr, p + 10, 8);
+        out[0] = zb_apsmeRemoveDevReq(&req) ? 0x18 : 0;
+        return 1;
+    }
+    case 0x7a: /* neighborCount */
+        if (n)
+        {
+            return RADIO_BAD_LENGTH;
+        }
+        out[0] = tl_zbNeighborTableNumGet();
+        return 1;
+    case 0x79: /* getNeighbor: enumerate active entries without physical slot holes */
+    {
+        if (n != 1)
+        {
+            return RADIO_BAD_LENGTH;
+        }
+        memset(out, 0, 15);
+        out[0] = EMBER_INDEX_OUT_OF_RANGE;
+        tl_zb_normal_neighbor_entry_t *neighbor = g_zb_neighborTbl.activeHead;
+        for (unsigned i = 0; neighbor && i < p[0]; ++i)
+        {
+            neighbor = neighbor->activeNext;
+        }
+        if (!neighbor || neighbor->addrmapIdx >= TL_ZB_NWK_ADDR_MAP_SIZE)
+        {
+            return 15;
+        }
+        tl_zb_addr_map_entry_t *addr = &g_nwkAddrMap.addrMap[neighbor->addrmapIdx];
+        if (!addr->used)
+        {
+            return 15;
+        }
+        out[0] = 0;
+        put16(out + 1, addr->shortAddr);
+        out[3] = neighbor->lqi;
+        out[4] = rf_lqi2cost(neighbor->lqi);
+        out[5] = neighbor->outgoingCost;
+        out[6] = neighbor->age;
+        memcpy(out + 7, addr->extAddr, 8);
+        return 15;
+    }
+    case 0x7b: /* getRouteTableEntry */
+    {
+        if (n != 1)
+        {
+            return RADIO_BAD_LENGTH;
+        }
+        memset(out, 0, 9);
+        out[0] = EMBER_INDEX_OUT_OF_RANGE;
+        if (p[0] >= ROUTING_TABLE_SIZE)
+        {
+            return 9;
+        }
+        const nwk_routingTabEntry_t *route = &g_routingTab[p[0]];
+        out[0] = 0;
+        put16(out + 1, route->dstAddr);
+        put16(out + 3, route->nextHopAddr);
+        out[5] = route->status == NWK_ROUTE_STATE_DISCOVERY_FAILED ? NWK_ROUTE_STATE_DISCOVERY_INACTIVE : route->status;
+        if (out[5] == NWK_ROUTE_STATE_DISCOVERY_INACTIVE)
+        {
+            put16(out + 1, 0xffff);
+        }
+        /* SDK 的 forgetCnt 以老化周期计，不是 EZSP 要求的秒数。 */
+        out[7] = !route->manyToOne ? 0 : route->noRouteCache ? 1 : 2;
+        out[8] = route->routeRecordRequired ? 2 : 0;
+        return 9;
+    }
     case 0x99: /* setRadioPower */
         if (n != 1)
         {
@@ -1539,7 +1767,10 @@ void radio_leave(const u8 *ieee, u8 rejoin)
     memcpy(event + 2, ieee, 8);
     event[10] = 2;
     put16(event + 12, 0xffff);
-    ezsp_callback(0x24, event, sizeof(event));
+    if (!ezsp_callback(0x24, event, sizeof(event)))
+    {
+        ezspCallbackLost();
+    }
 }
 
 bool radio_tc_join(zdo_tc_join_ind_t *ind)
@@ -1570,6 +1801,9 @@ bool radio_tc_join(zdo_tc_join_ind_t *ind)
     event[10] = ind->sta;
     event[11] = allow ? (ind->sta == SS_STANDARD_DEV_SECURED_REJOIN ? 3 : 0) : 2;
     put16(event + 12, parent);
-    ezsp_callback(0x24, event, sizeof(event));
+    if (!ezsp_callback(0x24, event, sizeof(event)))
+    {
+        ezspCallbackLost();
+    }
     return allow;
 }

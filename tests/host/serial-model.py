@@ -11,7 +11,10 @@ import tty
 from pathlib import Path
 
 lib = ctypes.CDLL("./model.so")
+if os.environ.get("TEST_TARGET"):
+    lib.sim_factory(2)
 lib.sim_init()
+lib.sim_flash_init()
 
 
 def power_cycle(*_):
@@ -30,6 +33,10 @@ while True:
             seg = data[i : i + 3]
             lib.ash_receive(seg, len(seg))
     lib.sim_step(int(time.monotonic() * 1000) & 0xFFFFFFFF)
+    capture = ctypes.create_string_buffer(4096)
+    received = lib.sim_ota_received(capture, len(capture))
+    if received:
+        Path(sys.argv[1]).with_suffix(".ota").write_bytes(capture.raw[:received])
     buf = ctypes.create_string_buffer(1024)
     n = lib.ash_read_tx(buf, len(buf))
     if n:

@@ -36,7 +36,8 @@
 #include "ota.h"
 #include "gp.h"
 #include "sampleGateway.h"
-#include "app_ui.h"
+#include "panel.h"
+#include "usb_serial.h"
 #include "radio.h"
 #if ZBHCI_EN
 #include "zbhci.h"
@@ -165,6 +166,10 @@ void user_app_init(void)
 
 #if ZCL_GP_SUPPORT
     gp_init(SAMPLE_GW_ENDPOINT);
+    /* 保留 SDK GP 安全与 ZCL 表，端点描述符由当前 EZSP 主机注册。 */
+    af_endpointUnregister(GREEN_POWER_ENDPOINT);
+    /* 原示例在 GP 窗口结束时同时关闭普通入网；两种窗口在主机中独立。 */
+    gp_registerAppCb(NULL);
     printf("[SYS] user_app_init: GreenPower init done\r\n");
 #endif
 
@@ -175,18 +180,6 @@ void user_app_init(void)
     printf("[SYS] user_app_init: completed\r\n");
 }
 
-
-void led_init(void)
-{
-    led_off(LED_PERMIT);
-    light_init();
-}
-
-void app_task(void)
-{
-    app_key_handler();
-    localPermitJoinState();
-}
 
 static void sampleGwSysException(void)
 {
@@ -221,7 +214,7 @@ void user_init(bool isRetention)
 #endif
 
     /* Initialize LEDs*/
-    led_init();
+    panelInit();
     printf("[SYS] LED init done\r\n");
 
 #if PA_ENABLE
@@ -253,10 +246,11 @@ void user_init(bool isRetention)
      * if needing to enable ZBHCI_EN
      *
      * */
+    usbSerialInit();
     zbhciInit();
     ev_on_poll(EV_POLL_HCI, zbhciTask);
 #endif
-    ev_on_poll(EV_POLL_IDLE, app_task);
+    ev_on_poll(EV_POLL_IDLE, panelPoll);
 
     //af_nodeDescStackRevisionSet(20);
 

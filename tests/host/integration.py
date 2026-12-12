@@ -3,11 +3,73 @@
 import asyncio
 import os
 import signal
+import struct
+from pathlib import Path
+
+from zigpy.ota import OtaImageWithMetadata
+from zigpy.ota.image import OTAImage
+from zigpy.ota.manager import update_firmware
+from zigpy.ota.providers import BaseOtaImageMetadata
 from dataclasses import replace
 
 import zigpy.types as t
 from bellows.zigbee.application import ControllerApplication
 from zigpy.exceptions import NetworkNotFormed
+
+
+async def check_ota(dev):
+    payload = bytes(range(256)) * 3
+    element = struct.pack("<HI", 0, len(payload)) + payload
+    binary = struct.pack("<IHHHHHIH32sI", 0x0BEEF11E, 0x100, 56, 0, 0x1234, 1, 2,
+                         2, b"B91 simulated end device", 56 + len(element)) + element
+    firmware, tail = OTAImage.deserialize(binary)
+    assert not tail
+    image = OtaImageWithMetadata(firmware=firmware, metadata=BaseOtaImageMetadata(
+        manufacturer_id=0x1234, image_type=1, file_version=2))
+    dev.ota_in_progress = True
+    try:
+        assert await asyncio.wait_for(update_firmware(dev, image), timeout=30) == 0
+    finally:
+        dev.ota_in_progress = False
+    capture = Path(os.environ["B91_TEST_WORK"]) / "source.ota"
+    for _ in range(40):
+        if capture.exists():
+            break
+        await asyncio.sleep(0.05)
+    assert capture.read_bytes() == binary
+    print(f"zigpy OTA client verified all {len(binary)} bytes and Upgrade End", flush=True)
+
+
+async def check_migration(app, cfg):
+    backup = await app.backups.create_backup(load_devices=True)
+    peer = app.get_device(nwk=0xabcd).ieee
+    source_keys = {k.partner_ieee: k.key for k in backup.network_info.key_table}
+    assert peer in source_keys
+    assert peer in backup.network_info.children
+    assert backup.network_info.nwk_addresses[peer] == 0xabcd
+    target = ControllerApplication({**cfg, "device": {**cfg["device"], "path": os.environ["TEST_TARGET_PORT"]}})
+    await target.connect()
+    try:
+        assert (await target._ezsp.getEui64())[0] != backup.node_info.ieee
+        await target.backups.restore_backup(backup)
+        for reboot in (False, True):
+            if reboot:
+                await target.disconnect()
+                os.kill(int(os.environ["TEST_TARGET_PID"]), signal.SIGUSR1)
+                await asyncio.sleep(0.1)
+                await target.connect()
+                await target.start_network()
+            await target.load_network_info(load_devices=True)
+            net = target.state.network_info
+            assert target.state.node_info.ieee == backup.node_info.ieee
+            assert net.pan_id == backup.network_info.pan_id and net.extended_pan_id == backup.network_info.extended_pan_id
+            assert net.network_key.key == backup.network_info.network_key.key
+            assert net.network_key.tx_counter >= backup.network_info.network_key.tx_counter + 10000
+            assert {k.partner_ieee: k.key for k in net.key_table} == source_keys
+            assert peer in net.children and net.nwk_addresses[peer] == 0xabcd
+    finally:
+        await target.disconnect()
+    print("Independent coordinator backup restored child, PAN, keys, counters after target restart", flush=True)
 
 
 async def check_address_restore(app):
@@ -83,6 +145,8 @@ async def main():
     try:
         ncp = app._ezsp
         assert ncp.ezsp_version == 13
+        assert await ncp.get_board_info() == ("TELINK", "B91-EZSP", "0.2.0.0 build 7")
+        assert not await ncp.can_burn_userdata_custom_eui64()
 
         async def boot_counter():
             result = await app._ezsp.getTokenData(token=0x1E263, index=0)
@@ -112,6 +176,8 @@ async def main():
         await app.form_network()
         await app.start_network()
         await app.load_network_info(load_devices=True)
+        assert app.state.node_info.model == "B91-EZSP"
+        assert app.state.node_info.manufacturer == "TELINK"
         assert app.state.network_info.channel in range(11, 27)
         assert app.state.network_info.stack_specific["ezsp"]["hashed_tclk"]
         packets = []
@@ -131,6 +197,7 @@ async def main():
         assert bytes([1, 42, 2]) in packets
         print("received Toggle", flush=True)
         await app.permit(0)
+        await check_ota(dev)
         pan = app.state.network_info.pan_id
         key = app.state.network_info.network_key.key
         previous_boots = await boot_counter()
@@ -145,6 +212,7 @@ async def main():
             pan == app.state.network_info.pan_id and key == app.state.network_info.network_key.key
         )
         print("bellows formed, scanned, resumed and read coordinator backup", flush=True)
+        await check_migration(app, cfg)
         await check_address_restore(app)
     finally:
         await app.disconnect()

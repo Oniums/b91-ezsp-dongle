@@ -7,18 +7,25 @@
  */
 #include "tl_common.h"
 #undef clock_time
+#include "check.h"
 static u32 ticks;
 #define clock_time() ticks
 #include "radio.c"
 zb_info_t g_zbInfo;
 ss_info_base_t ss_ib;
+static u8 factory_id[8] = {'B', '9', '1', 'M', 'O', 'D', 'E', 'L'};
+void sim_factory(u8 suffix)
+{
+    factory_id[7] = suffix;
+}
 void __real_generateIEEEAddr(void)
 {
-    memcpy(NIB_IEEE_ADDRESS(), "B91MODEL", 8);
+    memcpy(NIB_IEEE_ADDRESS(), factory_id, 8);
 }
 void sim_init(void)
 {
     NWK_NIB().stackProfile = 2;
+    NWK_NIB().maxChildren = 4;
     ss_ib.securityLevel = 5;
     __wrap_generateIEEEAddr();
     radio_ready(true);
@@ -31,6 +38,7 @@ aps_status_t aps_me_group_add_req(aps_add_group_req_t *r)
 {
     return r->ep ? APS_STATUS_SUCCESS : APS_STATUS_INVALID_PARAMETER;
 }
+void sim_add_child(void);
 static void peerStep(u32 now);
 static void edStep(void);
 aps_status_t aps_me_group_delete_req(aps_delete_group_req_t *r)
@@ -87,6 +95,10 @@ u32 ss_outgoingFrameCntGet(void)
     return ss_ib.outgoingFrameCounter;
 }
 static unsigned window;
+bool zb_getMacAssocPermit(void)
+{
+    return window != 0;
+}
 u8 zb_nlmePermitJoiningRequest(u8 duration)
 {
     window = duration;
@@ -94,6 +106,7 @@ u8 zb_nlmePermitJoiningRequest(u8 duration)
 }
 void zdo_ssInfoSaveToFlash(void)
 {
+    nv_flashWriteNew(1, NV_MODULE_APS, NV_ITEM_APS_SSIB, sizeof(ss_ib), (u8 *)&ss_ib);
 }
 static u8 nv[256][512];
 static u16 sizes[256];
@@ -120,9 +133,20 @@ nv_sts_t nv_resetModule(u8 mod)
 {
     return NV_SUCC;
 }
+static nwk_childNodesList_t children[4];
+static u8 child_count;
+static ss_dev_pair_set_t saved_peer;
+enum
+{
+    MODEL_CHILD_TOKEN = 0xf0,
+    MODEL_PAIR_TOKEN = 0xf1
+};
 nv_sts_t nv_resetToFactoryNew(void)
 {
+    child_count = 0;
+    memset(children, 0, sizeof(children));
     memset(sizes, 0, sizeof(sizes));
+    memset(&saved_peer, 0, sizeof(saved_peer));
     return NV_SUCC;
 }
 nv_sts_t nv_nwkFrameCountSaveToFlash(u32 c)
@@ -141,17 +165,33 @@ tl_zb_addr_map_entry_t *tl_zbNwkAddrMapEntryGet(u16 i)
 void tl_childNodesListGet(u8 i, nwk_childTableInfo_t *t)
 {
     memset(t, 0, sizeof(*t));
+    if (i < child_count)
+    {
+        t->info.childNodesNum = 1;
+        t->list[0] = children[i];
+    }
 }
 tl_zb_normal_neighbor_entry_t *nwk_neTblGetByShortAddr(u16 s)
 {
-    return 0;
+    static tl_zb_normal_neighbor_entry_t child;
+    for (unsigned i = 0; i < child_count; ++i)
+    {
+        if (children[i].nwkAddr == s)
+        {
+            return &child;
+        }
+    }
+    return NULL;
 }
 u16 ss_nodeMacAddrFromdevKeyPair(u16 i, u8 n, u8 *valid, addrExt_t *list)
 {
-    *valid = 0;
-    return 0;
+    *valid = saved_peer.used && i == 0 && n != 0;
+    if (*valid)
+    {
+        memcpy(*list, saved_peer.device_address, 8);
+    }
+    return saved_peer.used ? 1 : 0;
 }
-static ss_dev_pair_set_t saved_peer;
 u8 ss_devKeyPairFind(addrExt_t addr, ss_dev_pair_set_t *k)
 {
     if (!saved_peer.used || memcmp(addr, saved_peer.device_address, 8))
@@ -251,7 +291,7 @@ static u8 reply(u16 dst, u16 id, u8 tsn)
     }
     else if (id == 4)
     {
-        u8 simple[] = {1, 4, 1, 0, 0, 0, 1, 0, 0, 1, 6, 0};
+        u8 simple[] = {1, 4, 1, 0, 0, 0, 1, 0, 0, 2, 6, 0, 0x19, 0};
         data[4] = sizeof(simple);
         memcpy(data + 5, simple, sizeof(simple));
         size = 5 + sizeof(simple);
@@ -270,6 +310,96 @@ static u8 reply(u16 dst, u16 id, u8 tsn)
     return 0;
 }
 
+/* Only the simulated end device stores the image assembled from OTA blocks. */
+static u8 ota_image[4096];
+static u32 ota_total, ota_pos;
+static bool ota_complete;
+int sim_ota_received(u8 *out, unsigned capacity)
+{
+    if (!ota_complete || capacity < ota_pos)
+    {
+        return 0;
+    }
+    memcpy(out, ota_image, ota_pos);
+    ota_complete = false;
+    return ota_pos;
+}
+
+static void ota_reply(u8 ep, u16 address, const u8 *p, unsigned n)
+{
+    if (n < 3 || (p[0] & 0x0f) != 9)
+    {
+        return;
+    }
+    const u8 cmd = p[2];
+    if (cmd == 0)
+    {
+        ota_complete = false;
+        ota_pos = ota_total = 0;
+    }
+    else if (cmd == 2 && n == 16 && !p[3])
+    {
+        memcpy(&ota_total, p + 12, 4);
+        if (!ota_total || ota_total > sizeof(ota_image))
+        {
+            return;
+        }
+    }
+    else if (cmd == 5 && n >= 17 && !p[3])
+    {
+        u32 offset;
+        memcpy(&offset, p + 12, 4);
+        if (offset != ota_pos || !p[16] || n != 17u + p[16] || p[16] > ota_total - ota_pos)
+        {
+            return;
+        }
+        memcpy(ota_image + offset, p + 17, p[16]);
+        ota_pos += p[16];
+    }
+    else if (cmd == 7 && n == 19 && ota_pos && ota_pos == ota_total)
+    {
+        ota_complete = true;
+        return;
+    }
+    else
+    {
+        return;
+    }
+    rep_ep = ep;
+    dest = address;
+    cluster = 0x19;
+    data[0] = 1;
+    data[1] = ++zseq;
+    data[2] = !cmd ? 1 : ota_pos == ota_total ? 6 : 3;
+    data[3] = 0;
+    put16(data + 4, 0x1234);
+    put16(data + 6, 1);
+    u32 version = cmd ? 2 : 1;
+    memcpy(data + 8, &version, 4);
+    size = 12;
+    if (data[2] == 3)
+    {
+        memcpy(data + 12, &ota_pos, 4);
+        data[16] = 48;
+        size = 17;
+    }
+    due = 2;
+}
+
+/* The peer establishes its explicit link key after the trust-center join callback. */
+static void sim_peer_authenticated(void)
+{
+    if (saved_peer.used)
+    {
+        return;
+    }
+    ss_dev_pair_set_t pair = {.keyAttr = SS_VERIFIED_KEY, .apsLinkKeyType = SS_UNIQUE_LINK_KEY};
+    memcpy(pair.device_address, peer_ieee, 8);
+    CHECK(tc_export(1, 0, pair.linkKey) == 0);
+    pair.linkKey[0] ^= 0xaa;
+    ss_devKeyPairSave(&pair);
+}
+
 static apsdeDataConf_t confirm;
 static bool confirming;
 u8 af_dataSend(u8 ep, epInfo_t *dst, u16 id, u16 n, u8 *p, u8 *a)
@@ -286,6 +416,25 @@ u8 af_dataSend(u8 ep, epInfo_t *dst, u16 id, u16 n, u8 *p, u8 *a)
                                 .dstEndpoint = dst->dstEp,
                                 .clusterId = id};
     confirming = true;
+    if (dst->profileId == 0xc05e && id == 0x1000 && n == 9 && p[2] == 0)
+    {
+        /* A separate simulated Touchlink responder, on a different PAN. */
+        u8 msdu[39] = {0x0b, 0, 3, 0, 0x10, 0x5e, 0xc0, 0x19};
+        msdu[8] = p[1];
+        msdu[9] = 1;
+        memcpy(msdu + 10, p + 3, 4);
+        zb_mscp_data_ind_t ind = {
+            .msdu = msdu, .msduLength = sizeof(msdu), .srcPanId = 0x4567, .dstPanId = 0x4321, .mpduLinkQuality = 187};
+        ind.srcAddr.addrMode = ind.dstAddr.addrMode = 3;
+        memcpy(ind.srcAddr.addr.extAddr, peer_ieee, 8);
+        memcpy(ind.dstAddr.addr.extAddr, NIB_IEEE_ADDRESS(), 8);
+        extern void __wrap_aps_interPanDataIndCb(void *);
+        __wrap_aps_interPanDataIndCb(&ind);
+    }
+    if (dst->profileId == 0xa1e0)
+    {
+        return 0;
+    }
     if (dst->dstAddr.shortAddr >= 0xfff8)
     {
         return 0;
@@ -297,6 +446,11 @@ u8 af_dataSend(u8 ep, epInfo_t *dst, u16 id, u16 n, u8 *p, u8 *a)
     if (!ep)
     {
         return reply(dst->dstAddr.shortAddr, id, p[0]);
+    }
+    if (id == 0x19 && dst->dstAddr.shortAddr == 0xabcd)
+    {
+        ota_reply(ep, dst->dstAddr.shortAddr, p, n);
+        return 0;
     }
     if (n < 3 || p[2] != 0)
     {
@@ -315,6 +469,7 @@ u8 af_dataSend(u8 ep, epInfo_t *dst, u16 id, u16 n, u8 *p, u8 *a)
         data[size++] = p[i + 1];
         if (!p[i + 1] && (p[i] == 4 || p[i] == 5))
         {
+            sim_peer_authenticated();
             const char *v = p[i] == 4 ? "SONOFF" : "SNZB-01P";
             data[size++] = 0;
             data[size++] = 0x42;
@@ -330,6 +485,11 @@ u8 af_dataSend(u8 ep, epInfo_t *dst, u16 id, u16 n, u8 *p, u8 *a)
     due = 2;
     return 0;
 }
+u8 __real_af_dataSend(u8 ep, epInfo_t *dst, u16 id, u16 n, u8 *data, u8 *counter)
+{
+    return af_dataSend(ep, dst, id, n, data, counter);
+}
+
 static void peerStep(u32 now)
 {
     static bool announced;
@@ -345,6 +505,10 @@ static void peerStep(u32 now)
         memcpy(join.parentIeeeAddr, NIB_IEEE_ADDRESS(), 8);
         if (radio_tc_join(&join))
         {
+            if (!child_count)
+            {
+                sim_add_child();
+            }
             u8 arr[11] = {0xab, 0xcd, 11, 12, 13, 14, 15, 16, 17, 18, 0x80};
             usb_cdc_txMsg(ZBHCI_CMD_NODES_DEV_ANNCE_IND, 11, arr);
             announced = true;
@@ -355,6 +519,19 @@ static void peerStep(u32 now)
     {
         confirming = false;
         radio_confirm(&confirm);
+    }
+    /* Model one SDK proxy notification after the host opened GP commissioning. */
+    extern unsigned sim_gp_calls;
+    static unsigned previous_gp_calls;
+    if (previous_gp_calls != sim_gp_calls)
+    {
+        previous_gp_calls = sim_gp_calls;
+        epInfo_t dest = {.profileId = 0xa1e0, .dstAddrMode = APS_SHORT_GROUPADDR_NOEP};
+        dest.dstAddr.shortAddr = 0x0b84;
+        u8 note[] = {0x11, 1, 0, 0, 0, 1, 2, 3, 4, 1, 0, 0, 0, 0x22, 0};
+        u8 counter;
+        extern u8 __wrap_af_dataSend(u8, epInfo_t *, u16, u16, u8 *, u8 *);
+        CHECK(!__wrap_af_dataSend(242, &dest, 0x21, sizeof(note), note, &counter));
     }
     aps_data_ind_t ind = {.src_addr_mode = 2,
                           .dst_addr_mode = 2,
@@ -384,6 +561,7 @@ void ss_devKeyPairSave(ss_dev_pair_set_t *p)
 {
     saved_peer = *p;
     saved_peer.used = true;
+    nv_flashWriteNew(1, NV_MODULE_APP, MODEL_PAIR_TOKEN, sizeof(saved_peer), (u8 *)&saved_peer);
 }
 u8 ss_devKeyPairDelete(addrExt_t a)
 {
@@ -392,13 +570,28 @@ u8 ss_devKeyPairDelete(addrExt_t a)
         return NV_ITEM_NOT_FOUND;
     }
     memset(&saved_peer, 0, sizeof(saved_peer));
+    sizes[MODEL_PAIR_TOKEN] = 0;
     return NV_SUCC;
 }
 sys_diagnostics_t g_sysDiags;
 aps_pib_attributes_t aps_ib;
 u8 zb_nwkDirectJoinAccept(nlme_directJoin_req_t *r)
 {
-    return 1;
+    if (child_count >= 4)
+    {
+        return 1;
+    }
+    nwk_childNodesList_t *c = &children[child_count++];
+    c->nwkAddr = r->nwkAddr;
+    memcpy(c->extAddr, r->deviceAddr, 8);
+    nv_flashWriteNew(1, NV_MODULE_APP, MODEL_CHILD_TOKEN, sizeof(children), (u8 *)children);
+    return 0;
+}
+void sim_add_child(void)
+{
+    nlme_directJoin_req_t req = {.nwkAddr = 0xabcd};
+    memcpy(req.deviceAddr, peer_ieee, 8);
+    zb_nwkDirectJoinAccept(&req);
 }
 
 void tl_bdbReset2FN(void)
@@ -417,6 +610,17 @@ int sim_power_cycle(void)
     memset(&ss_ib, 0, sizeof(ss_ib));
     memset(&network, 0, sizeof(network));
     memset(restored_ieee, 0, sizeof(restored_ieee));
+    memset(children, 0, sizeof(children));
+    child_count = 0;
+    memset(&saved_peer, 0, sizeof(saved_peer));
+    nv_flashReadNew(1, NV_MODULE_APP, MODEL_PAIR_TOKEN, sizeof(saved_peer), (u8 *)&saved_peer);
+    if (nv_flashReadNew(1, NV_MODULE_APP, MODEL_CHILD_TOKEN, sizeof(children), (u8 *)children) == NV_SUCC)
+    {
+        while (child_count < 4 && children[child_count].nwkAddr)
+        {
+            ++child_count;
+        }
+    }
     nv_sts_t info = nv_flashReadNew(1, NV_MODULE_ZB_INFO, NV_ITEM_ZB_INFO, sizeof(g_zbInfo), (u8 *)&g_zbInfo);
     nv_sts_t security = nv_flashReadNew(1, NV_MODULE_APS, NV_ITEM_APS_SSIB, sizeof(ss_ib), (u8 *)&ss_ib);
     if (info == NV_ITEM_NOT_FOUND && security == NV_ITEM_NOT_FOUND)
@@ -460,6 +664,29 @@ static int checkJoinKeyTransport(const u8 *expected_key)
         || memcmp(saved.nwkSecurMaterialSet[saved.activeSecureMaterialIndex].key, expected_key, CCM_KEY_SIZE))
     {
         return 12;
+    }
+
+    if (radioPanelState() != PANEL_NETWORK)
+    {
+        return 20;
+    }
+    zb_nlmePermitJoiningRequest(180);
+    if (radioPanelState() != (PANEL_NETWORK | PANEL_PERMIT))
+    {
+        return 21;
+    }
+    zb_nlmePermitJoiningRequest(0);
+    aps_data_ind_t ind = {.src_addr_mode = APS_SHORT_SRCADDR_WITHEP};
+    const u8 report[] = {0};
+    radio_indication(&ind, report, sizeof(report));
+    if (radioPanelState() != (PANEL_NETWORK | PANEL_RX))
+    {
+        return 22;
+    }
+    sim_step(121);
+    if (radioPanelState() != PANEL_NETWORK)
+    {
+        return 23;
     }
 
     saved.preConfiguredKeyType |= SS_PRECONFIGURED_NWKKEY;
@@ -535,4 +762,80 @@ int sim_security(const u8 *input, const u8 *expected)
         return 7;
     }
     return 0;
+}
+
+/* Exercise coordinator-facing SDK calls with deterministic neighbor, route and confirmation state. */
+void sim_maintenance(void)
+{
+    u8 out[220], index = 0;
+    extern unsigned sim_gp_calls;
+    tl_zb_normal_neighbor_entry_t peer = {.lqi = 180, .age = 2, .outgoingCost = 3, .addrmapIdx = 1};
+    g_zb_neighborTbl.activeHead = &peer;
+    g_zb_neighborTbl.normalNeighborNum = 1;
+    g_nwkAddrMap.addrMap[1].used = true;
+    g_nwkAddrMap.addrMap[1].shortAddr = 0xabcd;
+    memcpy(g_nwkAddrMap.addrMap[1].extAddr, peer_ieee, 8);
+    CHECK(radio_command(0x7a, &index, 0, out) == 1 && out[0] == 1);
+    CHECK(radio_command(0x79, &index, 1, out) == 15 && !out[0] && get16(out + 1) == 0xabcd && out[3] == 180
+          && !memcmp(out + 7, peer_ieee, 8));
+    ++index;
+    CHECK(radio_command(0x79, &index, 1, out) == 15 && out[0]);
+    g_zb_neighborTbl.activeHead = NULL;
+    g_routingTab[index] = (nwk_routingTabEntry_t){.dstAddr = 0x1234, .nextHopAddr = 0xabcd, .manyToOne = 1};
+    CHECK(radio_command(0x7b, &index, 1, out) == 9 && !out[0] && get16(out + 3) == 0xabcd && out[7] == 2);
+    g_routingTab[index].status = NWK_ROUTE_STATE_DISCOVERY_FAILED;
+    CHECK(radio_command(0x7b, &index, 1, out) == 9 && out[5] == 3 && get16(out + 1) == 0xffff);
+    u8 removal[18] = {0xcd, 0xab};
+    memcpy(removal + 2, peer_ieee, 8);
+    memcpy(removal + 10, peer_ieee, 8);
+    CHECK(radio_command(0xa8, removal, 18, out) == 1 && !out[0]);
+    removal[0] = removal[1] = 0xff;
+    CHECK(radio_command(0xa8, removal, 18, out) == 1 && out[0]);
+    u8 next_key[16] = {0xb1, 0x77};
+    CHECK(tc_switch_key() && !tc_distribute_key(next_key) && tc_next_key());
+    tc_forget();
+    CHECK(tc_switch_key() && !tc_distribute_key(next_key));
+    u8 seq = ss_ib.activeKeySeqNum;
+    CHECK(!tc_switch_key() && ss_ib.activeKeySeqNum == (u8)(seq + 1) && tc_switch_key());
+
+    const u8 cmd[] = {0x19, 1, 2, 0};
+    epInfo_t control = {.profileId = 0xa1e0, .dstEp = 242, .dstAddrMode = APS_SHORT_DSTADDR_WITHEP};
+    control.dstAddr.shortAddr = 0xffff;
+    gpHostRequest(&control, 0x21, cmd, sizeof(cmd));
+    CHECK(sim_gp_calls == 1);
+    control.dstAddr.shortAddr = 0x1234;
+    gpHostRequest(&control, 0x21, cmd, sizeof(cmd));
+    CHECK(sim_gp_calls == 1);
+
+    MAC_IB().phyChannelCur = 15;
+    CHECK(interpanChannel(27) && !interpanChannel(20) && MAC_IB().phyChannelCur == 20);
+    u8 scan[34] = {33, 1, 0xc8, 1, 0xff, 0xff, 0xff, 0xff};
+    memcpy(scan + 10, NIB_IEEE_ADDRESS(), 8);
+    const u8 stub[] = {0x0b, 0, 0x0b, 0, 0x10, 0x5e, 0xc0, 0x11, 0, 0, 1, 2, 3, 4, 5, 6};
+    memcpy(scan + 18, stub, sizeof(stub));
+    CHECK(!interpanSend(scan, sizeof(scan), false));
+    scan[27] = 0x7f;
+    CHECK(interpanSend(scan, sizeof(scan), false));
+    interpanPoll(radioMillis() + 30000u);
+    CHECK(MAC_IB().phyChannelCur == 15);
+    g_bdbAttrs.nodeIsOnANetwork = true;
+    const u8 rst[] = {0xc0, 0x38, 0xbc, 0x7e};
+    ash_receive(rst, sizeof(rst));
+    const u8 version[] = {0, 0, 0, 13};
+    ezsp_command(version, sizeof(version));
+    u8 data[197] = {0};
+    aps_data_ind_t ind = {.src_addr_mode = APS_SHORT_SRCADDR_WITHEP};
+    CHECK(emitIndication(&ind, data, 196) && !emitIndication(&ind, data, 197));
+    memset(transfers, 0, sizeof(transfers));
+    for (unsigned i = 0; i < sizeof(transfers) / sizeof(*transfers); ++i)
+    {
+        transfers[i].used = true;
+        transfers[i].confirm_deadline = radioMillis();
+    }
+    ++ticks;
+    radio_clock_poll();
+    for (unsigned i = 0; i < sizeof(transfers) / sizeof(*transfers); ++i)
+    {
+        CHECK(!transfers[i].used && transfers[i].status == 0x66);
+    }
 }

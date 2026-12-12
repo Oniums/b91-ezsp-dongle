@@ -43,6 +43,12 @@ int radio_command(uint16_t id, const uint8_t *p, unsigned n, uint8_t *out);
  */
 void radio_session_reset(void);
 
+/** @return 本次 ASH 会话已协商 EZSP 时返回 true。 */
+bool ezspSessionActive(void);
+
+/** 在无法重试的事件被丢弃后调用，在下一帧通知主机。 */
+void ezspCallbackLost(void);
+
 /**
  * 将异步事件封装为当前会话的 EZSP 回调.
  *

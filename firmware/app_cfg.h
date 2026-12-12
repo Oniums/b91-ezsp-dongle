@@ -65,7 +65,7 @@ extern "C" {
 #define FLASH_PROTECT_ENABLE                    1
 
 /* Watch dog module */
-#define MODULE_WATCHDOG_ENABLE                  0
+#define MODULE_WATCHDOG_ENABLE                  1
 
 /* UART module */
 #if ZBHCI_UART
@@ -203,7 +203,7 @@ extern "C" {
 #define ZCL_GROUP_SUPPORT                       1
 #define ZCL_SCENE_SUPPORT                       1
 #define ZCL_OTA_SUPPORT                         0
-#define ZCL_GP_SUPPORT                          0
+#define ZCL_GP_SUPPORT                          1
 //test
 #define AF_TEST_ENABLE                          0
 

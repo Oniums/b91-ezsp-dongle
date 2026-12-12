@@ -87,4 +87,57 @@ lib.ash_poll(9600)
 assert isinstance(err, ErrorFrame)
 send(RstFrame())
 assert isinstance(drain()[0], RStackFrame)
+assert not lib.ezspSessionActive()
+lib.ezsp_callback.restype = ctypes.c_bool
+send(cmd)
+drain()
+send(AckFrame(res=0, ncp_ready=False, ack_num=1))
+assert not drain()
+for index in range(20):
+    assert lib.ezsp_callback(0x45, bytes([index]), 1)
+(first,) = drain()
+assert first.ezsp_frame == bytes([0, 0x90, 1, 0x45, 0, 0])
+assert not lib.ezsp_callback(0x45, b"x", 1)
+lib.ezspCallbackLost()
+# The host leaves the first report unacknowledged while submitting a command.
+send(DataFrame(frm_num=1, re_tx=False, ack_num=1, ezsp_frame=bytes([1, 0, 1, 5, 0])))
+(ack,) = drain()
+assert isinstance(ack, AckFrame) and ack.ack_num == 2
+send(NakFrame(res=0, ncp_ready=False, ack_num=1))
+(retry,) = drain()
+assert retry.re_tx and retry.ezsp_frame == first.ezsp_frame
+send(AckFrame(res=0, ncp_ready=False, ack_num=2))
+(reply,) = drain()
+assert reply.ezsp_frame == bytes([1, 0x81, 1, 5, 0])  # one-shot EZSP overflow flag
+last = reply
+for index in range(1, 20):
+    send(AckFrame(res=0, ncp_ready=False, ack_num=(last.frm_num + 1) % 8))
+    (last,) = drain()
+    assert last.ezsp_frame == bytes([0, 0x90, 1, 0x45, 0, index])
+send(AckFrame(res=0, ncp_ready=False, ack_num=(last.frm_num + 1) % 8))
+assert not drain()
+assert lib.ezsp_callback(0x45, b"y", 1)
+send(RstFrame())
+(reset,) = drain()
+assert isinstance(reset, RStackFrame) and not lib.ezspSessionActive()
+assert not lib.ezsp_callback(0x45, b"z", 1)
+send(cmd)
+_, reply = drain()
+assert reply.ezsp_frame[1] == 0x80
+print("20 queued callbacks, priority response, retransmission, FIFO, overflow and session isolation passed")
 print("ASH v2 CRC/NAK, duplicate suppression, retransmission, timeout and reset passed")
+
+# One virtual day of full callback bursts, including 32-bit millisecond rollover.
+send(AckFrame(res=0, ncp_ready=False, ack_num=(reply.frm_num + 1) % 8))
+assert not drain()
+for burst in range(2880):
+    lib.ash_poll((0xFFFF0000 + burst * 30000) & 0xFFFFFFFF)
+    for index in range(20):
+        item = (burst * 20 + index).to_bytes(4, "little")
+        assert lib.ezsp_callback(0x45, item, len(item))
+    for index in range(20):
+        (frame,) = drain()
+        assert frame.ezsp_frame[5:] == (burst * 20 + index).to_bytes(4, "little")
+        send(AckFrame(res=0, ncp_ready=False, ack_num=(frame.frm_num + 1) % 8))
+    assert not drain()
+print("57,600 ASH callbacks delivered in order over 24 simulated hours including timer rollover")

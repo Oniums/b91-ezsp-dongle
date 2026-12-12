@@ -22,7 +22,10 @@ const transport = {
         ezsp.setProtocolVersion(13);
         const [versionStatus, version] = await ezsp.ezspGetVersionStruct();
         assert.equal(versionStatus, 0);
-        assert.equal(version.build, 4);
+        const [boardLength, board] = await ezsp.ezspGetMfgToken(0x02);
+        assert.equal(boardLength, 16);
+        assert.deepEqual(Buffer.from(board), Buffer.from('B91-EZSP'.padEnd(16, '\0')));
+        assert.equal(version.build, 7);
         for (let i = 0; i < 12; i++) {
             const data = Array.from({length: 90}, (_, j) => (i * 11 + j) & 255);
             assert.deepEqual(Array.from(await ezsp.ezspEcho(Buffer.from(data))), data);
@@ -67,6 +70,32 @@ const transport = {
         const endpoints = controller.getDevices().find(d => d.type === 'Coordinator').endpoints;
         assert.ok(endpoints.length > 0);
         if (expected === 'reset') {
+            await controller.adapter.setChannelInterPAN(20);
+            const messages = [];
+            controller.adapter.ezsp.once('touchlinkMessage', (...args) => messages.push(args));
+            const scan = Buffer.from([0x11, 42, 0, 1, 2, 3, 4, 5, 6]);
+            await controller.adapter.sendZclFrameInterPANBroadcast({command: {}, cluster: {ID: 0x1000},
+                toBuffer: () => scan}, 2000, true);
+            await controller.adapter.restoreChannelInterPAN();
+            assert.equal(messages.length, 1);
+            assert.equal(messages[0][0], 0x4567);
+            assert.equal(messages[0][3], 187);
+            assert.deepEqual(messages[0][4].subarray(0,7), Buffer.from([0x19,42,1,1,2,3,4]));
+            console.log('Ember Touchlink model scan response decoded and channel restored');
+            const packets = [];
+            controller.adapter.on('zclPayload', packet => {
+                if (packet.clusterID === 0x21 && packet.endpoint === 242) packets.push(packet);
+            });
+            const gp = {profileId: 0xa1e0, clusterId: 0x21, sourceEndpoint: 242,
+                destinationEndpoint: 242, options: 0, groupId: 0, sequence: 0};
+            const [status] = await controller.adapter.ezsp.ezspSendBroadcast(
+                0, 0xfffd, 0, gp, 0, 78, Buffer.from([0x19,1,2,1]));
+            assert.equal(status, 0);
+            for (let i=0; i<40 && !packets.length; ++i) await delay(50);
+            assert.equal(packets.length, 1);
+            assert.equal(packets[0].groupID, 0x0b84);
+            assert.equal(packets[0].data[13], 0x22);
+            console.log('Ember received a simulated Green Power proxy notification on endpoint 242');
             const buttons = [];
             controller.adapter.on('zclPayload', p => {
                 if (p.clusterID === 6)

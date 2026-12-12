@@ -26,7 +26,7 @@ endforeach()
 list(REMOVE_ITEM sources "${GW}/sampleGatewayEpCfg.c" "${GW}/sampleGateway.c"
     "${GW}/zb_appCb.c" "${S}/zigbee/bdb/bdb.c" "${S}/zigbee/zdo/zdp.c" "${S}/proj/drivers/usb/app/usbcdc.c"
     "${S}/zbhci/usbCDC/zbhci_usb_cdc.c")
-# Keep the tested reference-board button mapping and sampleGW diagnostics at their SDK link positions.
+# Replace the SDK panel and ZCL callbacks at their original link positions.
 foreach(source app_ui.c zcl_sampleGatewayCb.c)
     list(FIND sources "${GW}/${source}" source_index)
     if(source_index EQUAL -1)
@@ -43,7 +43,7 @@ add_custom_command(OUTPUT "${tc_object}" "${tc_archive}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tc-object.cmake"
     DEPENDS "${coordinator_lib}" cmake/tc-object.cmake cmake/tc-calls.py VERBATIM)
 add_executable(${image} "${tc_object}" firmware/security.c firmware/edscan.c firmware/peers.c firmware/sampleGatewayEpCfg.c firmware/sampleGateway.c firmware/zb_appCb.c
-    firmware/bdb.c firmware/usbcdc.c firmware/zdp.c firmware/ash.c firmware/ezsp.c firmware/radio.c ${sources}
+    firmware/bdb.c firmware/update.c firmware/interpan.c firmware/gp_host.c firmware/usb_serial.c firmware/usbcdc.c firmware/zdp.c firmware/ash.c firmware/ezsp.c firmware/radio.c ${sources}
     "${S}/platform/boot/b91/cstartup_b91.S" "${S}/platform/boot/link_cfg.S")
 set_target_properties(${image} PROPERTIES SUFFIX ".elf")
 target_include_directories(${image} PRIVATE firmware "${S}/zigbee/bdb" "${S}/proj/drivers/usb/app" "${S}/apps/common" "${GW}"
@@ -56,7 +56,7 @@ target_compile_options(${image} PRIVATE ${cpu} -O2 -ffunction-sections -fdata-se
     -fomit-frame-pointer -fno-strict-aliasing $<$<COMPILE_LANGUAGE:C>:-std=gnu99>)
 set(linker "${S}/platform/boot/b91/boot_b91.link")
 set_property(TARGET ${image} APPEND PROPERTY LINK_DEPENDS "${linker}")
-target_link_options(${image} PRIVATE ${cpu} -Wl,--wrap=rf_startEDScan,--wrap=rf_stopEDScan,--wrap=generateIEEEAddr -fuse-ld=bfd -nostartfiles "-T${linker}" -Wl,--gc-sections "-Wl,-Map,${image}.map")
+target_link_options(${image} PRIVATE ${cpu} -Wl,--wrap=rf_startEDScan,--wrap=rf_stopEDScan,--wrap=generateIEEEAddr,--wrap=usbdesc_get_serial,--wrap=aps_interPanDataIndCb,--wrap=af_dataSend -fuse-ld=bfd -nostartfiles "-T${linker}" -Wl,--gc-sections "-Wl,-Map,${image}.map")
 target_link_libraries(${image} PRIVATE -Wl,--start-group "${tc_archive}"
     "${S}/platform/lib/libdrivers_b91.a" "${S}/platform/riscv/libfirmware_encrypt.a" -Wl,--end-group)
 # The vendor postprocessor updates the image length and appends the firmware check.

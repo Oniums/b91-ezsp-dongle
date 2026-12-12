@@ -42,14 +42,18 @@ unsigned ash_read_tx(uint8_t *out, unsigned capacity);
  */
 void ash_poll(uint32_t now_ms);
 
+/** @return 回调已用尽可用槽位时返回 true，同步应答使用独立缓冲区。 */
+bool ashCallbackQueueFull(void);
+
 /**
  * 将一帧 EZSP 数据复制到 ASH 发送队列.
  *
  * @param[in] data 待发送帧，函数返回后可复用。
  * @param[in] length 帧长，范围为 1 到 ASH_MTU。
+ * @param[in] callback true 表示异步回调，false 表示同步应答。同步应答优先于尚未发送的回调。
  * @return 成功入队返回 true；断连、长度无效或队列满返回 false。
  */
-bool ash_send(const uint8_t *data, unsigned length);
+bool ash_send(const uint8_t *data, unsigned length, bool callback);
 
 /**
  * 处理已通过 ASH 校验的请求，并向 ASH 提交同步应答.

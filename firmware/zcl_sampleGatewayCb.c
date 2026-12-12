@@ -33,6 +33,7 @@
 #include "zcl_include.h"
 #include "sampleGateway.h"
 #include "app_ui.h"
+#include "panel.h"
 #if ZBHCI_EN
 #include "zbhci.h"
 #endif
@@ -512,16 +513,10 @@ void sampleGW_zclIdentifyCmdHandler(u8 endpoint, u16 srcAddr, u16 identifyTime)
     printf("[ZCL] IdentifyCmd: endpoint=%d, srcAddr=0x%x, identifyTime=%d\r\n", endpoint, srcAddr, identifyTime);
     g_zcl_identifyAttrs.identifyTime = identifyTime;
 
-    if (identifyTime == 0) {
-        printf("[ZCL] Identify: stop identify\r\n");
-        sampleGW_zclIdentifyTimerStop();
-        light_blink_stop();
-    }else{
-        if (!identifyTimerEvt) {
-            printf("[ZCL] Identify: start blinking for %d seconds\r\n", identifyTime);
-            light_blink_start(identifyTime, 500, 500);
-            identifyTimerEvt = TL_ZB_TIMER_SCHEDULE(sampleGW_zclIdentifyTimerCb, NULL, 1000);
-        }
+    sampleGW_zclIdentifyTimerStop();
+    panelIdentify(identifyTime);
+    if (identifyTime) {
+        identifyTimerEvt = TL_ZB_TIMER_SCHEDULE(sampleGW_zclIdentifyTimerCb, NULL, 1000);
     }
 }
 

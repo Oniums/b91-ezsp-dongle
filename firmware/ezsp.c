@@ -13,9 +13,40 @@
 
 static bool negotiated;
 static uint8_t sequence;
+static bool overflow;
+
+bool ezspSessionActive(void)
+{
+    return negotiated;
+}
+
+void ezspCallbackLost(void)
+{
+    if (negotiated)
+    {
+        overflow = true;
+    }
+}
+
+static bool sendFrame(uint8_t *frame, unsigned length, bool callback)
+{
+    /* EZSP v13 的 OVERFLOW 位报告自上一帧以来丢失了回调。 */
+    if (overflow)
+    {
+        frame[1] |= 0x01;
+    }
+    if (!ash_send(frame, length, callback))
+    {
+        return false;
+    }
+    overflow = false;
+    return true;
+}
+
 void ezsp_reset(void)
 {
     negotiated = false;
+    overflow = false;
     sequence = 0;
     radio_session_reset();
 }
@@ -23,13 +54,13 @@ void ezsp_reset(void)
 bool ezsp_callback(uint16_t id, const uint8_t *p, unsigned n)
 {
     uint8_t frame[ASH_MTU] = {sequence, 0x90, 1};
-    if (!negotiated || n > sizeof(frame) - 5)
+    if (!negotiated || ashCallbackQueueFull() || n > sizeof(frame) - 5)
     {
         return false;
     }
     put16(frame + 3, id);
     memcpy(frame + 5, p, n);
-    return ash_send(frame, 5 + n);
+    return sendFrame(frame, 5 + n, true);
 }
 
 void ezsp_command(const uint8_t *frame, unsigned length)
@@ -89,7 +120,7 @@ void ezsp_command(const uint8_t *frame, unsigned length)
     else if (id == 0xaa && n == 1 && p[0] == 0x11)
     {
         /* Own pre-release build number; do not claim a Silicon Labs stack release. */
-        const uint8_t version[] = {0, 7, 4, 0, 0, 2, 0, 0, 0};
+        const uint8_t version[] = {0, 7, 7, 0, 0, 2, 0, 0, 0};
         memcpy(out, version, sizeof(version));
         size = sizeof(version);
     }
@@ -111,5 +142,5 @@ void ezsp_command(const uint8_t *frame, unsigned length)
     {
         put16(reply + 3, id);
     }
-    ash_send(reply, header + size);
+    sendFrame(reply, header + size, false);
 }
