@@ -277,6 +277,7 @@ static struct
     u16 clusters[64];
 } endpoints[MAX_ACTIVE_EP_NUMBER];
 static u8 endpoint_count;
+static bool replace_endpoints;
 
 /* Host message tags are independent of the stack-assigned APS counter. */
 static struct ApsTransfer
@@ -352,10 +353,7 @@ void radio_session_reset(void)
         wildcard = join_policy = allow_rejoin = install_only = false;
         ss_ib.tcPolicy.allowJoins = ss_ib.tcPolicy.allowRejoins = false;
     }
-    while (endpoint_count)
-    {
-        af_endpointUnregister(endpoints[--endpoint_count].desc.endpoint);
-    }
+    replace_endpoints = endpoint_count != 0;
     stack_event = 0;
     localReset();
     radio_scan_cancel();
@@ -611,8 +609,19 @@ static int sendAps(u16 id, const u8 *p, unsigned n, u8 *out)
     {
         return localDescriptor(aps, p[payload_at - 2], p + payload_at, n - payload_at, out);
     }
+    u8 source_ep = aps[4];
+    enum
+    {
+        LAST_APPLICATION_EP = 240
+    };
     dest.dstEp = aps[5];
     dest.profileId = get16(aps);
+    if (id == SEND_UNICAST && dest.profileId == HA_PROFILE_ID && source_ep > ZDO_EP && source_ep <= LAST_APPLICATION_EP
+        && !af_profileMatchedLocal(HA_PROFILE_ID, source_ep)
+        && af_profileMatchedLocal(HA_PROFILE_ID, SAMPLE_GW_ENDPOINT))
+    {
+        source_ep = SAMPLE_GW_ENDPOINT;
+    }
     if (group || broadcast)
     {
         dest.radius = aps[11];
@@ -638,12 +647,13 @@ static int sendAps(u16 id, const u8 *p, unsigned n, u8 *out)
             continue;
         }
         u8 sequence;
-        u8 status = af_dataSend(aps[4], &dest, get16(aps + 2), n - payload_at, (u8 *)p + payload_at, &sequence);
+        u8 status = af_dataSend(source_ep, &dest, cluster, n - payload_at, (u8 *)p + payload_at, &sequence);
         if (status)
         {
             out[0] = 0x18;
             return 2;
         }
+        replace_endpoints = false;
         if (aps[4] == 242)
         {
             gpHostRequest(&dest, cluster, p + payload_at, n - payload_at);
@@ -705,11 +715,23 @@ static u8 addEndpoint(const u8 *p, unsigned n)
     {
         return EZSP_INVALID_VALUE;
     }
+    if (p[6] + p[7] > 64)
+    {
+        return 0x35;
+    }
+    if (replace_endpoints)
+    {
+        while (endpoint_count)
+        {
+            af_endpointUnregister(endpoints[--endpoint_count].desc.endpoint);
+        }
+        replace_endpoints = false;
+    }
     if (af_simpleDescGet(p[0]))
     {
         return EZSP_INVALID_CALL;
     }
-    if (endpoint_count == MAX_ACTIVE_EP_NUMBER || p[6] + p[7] > 64)
+    if (endpoint_count == MAX_ACTIVE_EP_NUMBER)
     {
         return 0x35;
     }
@@ -941,7 +963,7 @@ int radio_command(u16 id, const u8 *p, unsigned n, u8 *out)
             out[1] = 0;
             return 2;
         }
-        out[0] = af_simpleDescGet(p[1]) ? 0 : EZSP_INVALID_VALUE;
+        out[0] = !replace_endpoints && af_simpleDescGet(p[1]) ? 0 : EZSP_INVALID_VALUE;
         out[1] = 2;
         put16(out + 2, out[0] ? 0 : 1);
         return 4;

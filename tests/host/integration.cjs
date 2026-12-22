@@ -25,7 +25,7 @@ const transport = {
         const [boardLength, board] = await ezsp.ezspGetMfgToken(0x02);
         assert.equal(boardLength, 16);
         assert.deepEqual(Buffer.from(board), Buffer.from('B91-EZSP'.padEnd(16, '\0')));
-        assert.equal(version.build, 7);
+        assert.equal(version.build, 8);
         for (let i = 0; i < 12; i++) {
             const data = Array.from({length: 90}, (_, j) => (i * 11 + j) & 255);
             assert.deepEqual(Array.from(await ezsp.ezspEcho(Buffer.from(data))), data);
@@ -33,6 +33,8 @@ const transport = {
         assert.equal(await ezsp.ezspNetworkState(), 0);
         assert.equal(await ezsp.ezspAddEndpoint(1, 0x104, 0x65, 1, [0, 3, 6], [6]), 0);
         assert.equal((await ezsp.ezspGetEndpointFlags(1))[0], 0);
+        assert.equal(await ezsp.ezspAddEndpoint(3, 0x104, 0x65, 1, [], [7]), 0);
+        assert.equal((await ezsp.ezspGetEndpointFlags(3))[0], 0);
         console.log(
             'Ember ASH reset, two VERSION requests, 12 ECHOs, networkState, endpoint registration passed');
     } finally {
@@ -69,6 +71,7 @@ const transport = {
         assert.ok(backup.ezsp.hashed_tclk.length === 16);
         const endpoints = controller.getDevices().find(d => d.type === 'Coordinator').endpoints;
         assert.ok(endpoints.length > 0);
+        assert.notEqual((await controller.adapter.ezsp.ezspGetEndpointFlags(3))[0], 0);
         if (expected === 'reset') {
             await controller.adapter.setChannelInterPAN(20);
             const messages = [];
@@ -116,6 +119,17 @@ const transport = {
             assert(buttons.includes(2));
             console.log('received Toggle');
             await controller.permitJoin(0);
+            const actions = [1, 2, 1, 2];
+            for (const [index, action] of actions.entries()) {
+                const endpoint = dev.getEndpoint(index + 1) ?? dev.createEndpoint(index + 1);
+                await endpoint.write('genOnOffSwitchCfg', {switchActions: action});
+            }
+            for (const [index, action] of actions.entries()) {
+                const result = await dev.getEndpoint(index + 1).read('genOnOffSwitchCfg', ['switchActions']);
+                assert.equal(result.switchActions, action);
+            }
+            console.log('Ember EP1-4 switch writes and readback passed');
+            assert.notEqual((await controller.adapter.ezsp.ezspGetEndpointFlags(3))[0], 0);
         }
         await controller.stop();
         console.log('ember', expected, 'endpoints', endpoints.map(e => e.ID), 'backup verified');

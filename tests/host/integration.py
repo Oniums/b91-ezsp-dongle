@@ -14,7 +14,61 @@ from dataclasses import replace
 
 import zigpy.types as t
 from bellows.zigbee.application import ControllerApplication
+from zigpy.endpoint import Status
 from zigpy.exceptions import NetworkNotFormed
+from zigpy.zdo.types import SimpleDescriptor
+
+
+async def check_switch_endpoints(app, dev):
+    """Extend the interview fixture with four switch servers and check both EZSP callbacks."""
+    sent = []
+    received = []
+
+    def record_frame(name, args):
+        if name in ("messageSentHandler", "incomingMessageHandler"):
+            frame = args[2] if name == "messageSentHandler" else args[1]
+            if frame.clusterId == 0x0007:
+                target = sent if name == "messageSentHandler" else received
+                target.append((frame.sourceEndpoint, frame.destinationEndpoint))
+
+    callback = app._ezsp.add_callback(record_frame)
+    try:
+        actions = {1: 1, 2: 2, 3: 1, 4: 2}
+        for number, action in actions.items():
+            endpoint = dev.endpoints.get(number) or dev.add_endpoint(number)
+            endpoint.profile_id = 0x0104
+            switch = endpoint.add_input_cluster(0x0007)
+            endpoint.status = Status.ZDO_INIT
+            result = await switch.write_attributes({"switch_actions": action})
+            assert result[0][0].status == 0
+        for number, action in actions.items():
+            switch = dev.endpoints[number].in_clusters[0x0007]
+            values, errors = await switch.read_attributes(["switch_actions"], allow_cache=False)
+            assert not errors and values["switch_actions"] == action
+        assert sent == [(number, number) for number in actions] * 2
+        assert received == [(number, 1) for number in actions] * 2
+        await app.add_endpoint(
+            SimpleDescriptor(
+                endpoint=4,
+                profile=0x0104,
+                device_type=0,
+                device_version=0,
+                input_clusters=[],
+                output_clusters=[0x0007],
+            )
+        )
+        switch = dev.endpoints[4].in_clusters[0x0007]
+        values, errors = await switch.read_attributes(["switch_actions"], allow_cache=False)
+        assert not errors and values["switch_actions"] == actions[4]
+        assert sent[-1] == received[-1] == (4, 4)
+        values, errors = await dev.endpoints[2].in_clusters[0x0007].read_attributes(
+            ["switch_actions"], allow_cache=False
+        )
+        assert not errors and values["switch_actions"] == actions[2]
+        assert sent[-1] == (2, 2) and received[-1] == (2, 1)
+        print("bellows EP1-4 switch writes, readback and APS callbacks passed", flush=True)
+    finally:
+        app._ezsp.remove_callback(callback)
 
 
 async def check_ota(dev):
@@ -145,7 +199,7 @@ async def main():
     try:
         ncp = app._ezsp
         assert ncp.ezsp_version == 13
-        assert await ncp.get_board_info() == ("TELINK", "B91-EZSP", "0.2.0.0 build 7")
+        assert await ncp.get_board_info() == ("TELINK", "B91-EZSP", "0.2.0.0 build 8")
         assert not await ncp.can_burn_userdata_custom_eui64()
 
         async def boot_counter():
@@ -197,6 +251,7 @@ async def main():
         assert bytes([1, 42, 2]) in packets
         print("received Toggle", flush=True)
         await app.permit(0)
+        await asyncio.wait_for(check_switch_endpoints(app, dev), timeout=10)
         await check_ota(dev)
         pan = app.state.network_info.pan_id
         key = app.state.network_info.network_key.key

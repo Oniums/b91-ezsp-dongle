@@ -271,14 +271,14 @@ static u8 due;
 static u8 data[160];
 static u8 size;
 static u8 zseq;
-static u8 rep_ep;
+static u8 reply_src_ep;
+static u8 reply_dst_ep;
 static u16 dest;
 static u16 cluster;
 static u8 reply(u16 dst, u16 id, u8 tsn)
 {
     dest = dst;
     cluster = id | 0x8000;
-    rep_ep = 0;
     data[0] = tsn;
     data[1] = 0;
     data[2] = dst;
@@ -325,7 +325,7 @@ int sim_ota_received(u8 *out, unsigned capacity)
     return ota_pos;
 }
 
-static void ota_reply(u8 ep, u16 address, const u8 *p, unsigned n)
+static void ota_reply(u16 address, const u8 *p, unsigned n)
 {
     if (n < 3 || (p[0] & 0x0f) != 9)
     {
@@ -365,7 +365,6 @@ static void ota_reply(u8 ep, u16 address, const u8 *p, unsigned n)
     {
         return;
     }
-    rep_ep = ep;
     dest = address;
     cluster = 0x19;
     data[0] = 1;
@@ -398,6 +397,37 @@ static void sim_peer_authenticated(void)
     CHECK(tc_export(1, 0, pair.linkKey) == 0);
     pair.linkKey[0] ^= 0xaa;
     ss_devKeyPairSave(&pair);
+}
+
+static void switchReply(const epInfo_t *dst, const u8 *request, u16 length)
+{
+    static u8 actions[4];
+    CHECK(dst->profileId == HA_PROFILE_ID && dst->dstEp >= 1 && dst->dstEp <= sizeof(actions));
+    CHECK(length >= 5 && get16(request + 3) == 0x0010);
+    u8 *action = &actions[dst->dstEp - 1];
+    dest = dst->dstAddr.shortAddr;
+    cluster = ZCL_CLUSTER_GEN_ON_OFF_SWITCH_CONFIG;
+    data[0] = 0x18;
+    data[1] = request[1];
+    if (request[2] == ZCL_CMD_WRITE)
+    {
+        CHECK(length == 7 && request[5] == ZCL_DATA_TYPE_ENUM8 && request[6] <= 2);
+        *action = request[6];
+        data[2] = ZCL_CMD_WRITE_RSP;
+        data[3] = ZCL_STA_SUCCESS;
+        size = 4;
+    }
+    else
+    {
+        CHECK(length == 5 && request[2] == ZCL_CMD_READ);
+        data[2] = ZCL_CMD_READ_RSP;
+        put16(data + 3, 0x0010);
+        data[5] = ZCL_STA_SUCCESS;
+        data[6] = ZCL_DATA_TYPE_ENUM8;
+        data[7] = *action;
+        size = 8;
+    }
+    due = 2;
 }
 
 static apsdeDataConf_t confirm;
@@ -443,20 +473,26 @@ u8 af_dataSend(u8 ep, epInfo_t *dst, u16 id, u16 n, u8 *p, u8 *a)
     {
         return 0;
     }
+    reply_src_ep = dst->dstEp;
+    reply_dst_ep = ep;
     if (!ep)
     {
         return reply(dst->dstAddr.shortAddr, id, p[0]);
     }
     if (id == 0x19 && dst->dstAddr.shortAddr == 0xabcd)
     {
-        ota_reply(ep, dst->dstAddr.shortAddr, p, n);
+        ota_reply(dst->dstAddr.shortAddr, p, n);
+        return 0;
+    }
+    if (id == ZCL_CLUSTER_GEN_ON_OFF_SWITCH_CONFIG)
+    {
+        switchReply(dst, p, n);
         return 0;
     }
     if (n < 3 || p[2] != 0)
     {
         return 0;
     }
-    rep_ep = ep;
     dest = dst->dstAddr.shortAddr;
     cluster = id;
     data[0] = 0x18;
@@ -518,6 +554,10 @@ static void peerStep(u32 now)
     if (confirming)
     {
         confirming = false;
+        if (confirm.srcEndpoint && confirm.clusterId == ZCL_CLUSTER_GEN_ON_OFF_SWITCH_CONFIG)
+        {
+            CHECK(af_simpleDescGet(confirm.srcEndpoint));
+        }
         radio_confirm(&confirm);
     }
     /* Model one SDK proxy notification after the host opened GP commissioning. */
@@ -537,13 +577,17 @@ static void peerStep(u32 now)
                           .dst_addr_mode = 2,
                           .lqi = 188,
                           .src_short_addr = dest,
-                          .profile_id = rep_ep ? 0x104 : 0,
-                          .src_ep = rep_ep,
-                          .dst_ep = rep_ep,
+                          .profile_id = reply_dst_ep ? HA_PROFILE_ID : ZDO_PROFILE_ID,
+                          .src_ep = reply_src_ep,
+                          .dst_ep = reply_dst_ep,
                           .cluster_id = cluster};
     if (due)
     {
         due = 0;
+        if (ind.profile_id == HA_PROFILE_ID && ind.cluster_id == ZCL_CLUSTER_GEN_ON_OFF_SWITCH_CONFIG)
+        {
+            CHECK(af_profileIdMatched(ind.profile_id, af_simpleDescGet(ind.dst_ep)));
+        }
         radio_indication(&ind, data, size);
     }
     if (announced && (s32)(now - next) >= 0)
@@ -602,6 +646,9 @@ void tl_bdbReset2FN(void)
 }
 int sim_power_cycle(void)
 {
+    af_init();
+    endpoint_count = 0;
+    replace_endpoints = false;
     tc_forget();
     boot_counted = false;
     ready = network_owned = false;

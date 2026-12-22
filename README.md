@@ -4,7 +4,7 @@
 
 ## 连接
 
-参考板可直接下载 [build 4 烧录固件（BIN）](https://github.com/Oniums/b91-ezsp-dongle/releases/download/v0.2.0-build.4/b91-ezsp-v13-build4.bin)。[发布页](https://github.com/Oniums/b91-ezsp-dongle/releases/tag/v0.2.0-build.4) 提供 SHA-256 校验文件。
+参考板可直接下载 [build 8 预发布固件（BIN）](https://github.com/Oniums/b91-ezsp-dongle/releases/download/v0.2.0-build.8/b91-ezsp-v13-build8.bin)。[发布页](https://github.com/Oniums/b91-ezsp-dongle/releases/tag/v0.2.0-build.8) 提供 SHA-256 校验文件。
 
 将 BIN 作为独立应用写入 Flash 偏移 `0x000000`。升级已有网络时，只更新应用区，保留网络 NV。主机选择枚举出的 USB CDC 串口。此镜像用于新建网络或恢复本固件创建的网络。切换已有 ZiGate 网络的迁移流程尚未验证。
 
@@ -49,11 +49,19 @@ USB 使用物理 Flash 的 UID 生成序列号，恢复另一份 Zigbee 备份�
 
 ASH 保留独立的同步应答槽，另可缓存 20 帧异步回调（含正在等待确认的回调）。主机恢复读取时，先完成当前在途帧，再优先返回同步应答，已缓存的回调按原顺序送出。缓存满时可重试的事件留在生产端；无法重试的回调丢失时，后续 EZSP 帧通过 `OVERFLOW` 标志通知主机。
 
+## build 8：ZHA 多端点读写
+
+zigpy 访问设备 EP2 时，可能同时指定协调器 EP2 为源端点。默认情况下，协调器 EP2 属于 ZLL，不能接收 HA 的响应，EP3、EP4 则没有注册。build 8 发送 HA（`0x0104`）单播时，若指定的本地应用端点不匹配且 EP1 已注册为 HA，就改从 EP1 发送。设备目的端点不变，发送确认保留主机原始端点，入站消息报告实际端点。已匹配的源端点、ZDO、Green Power、组播和广播不走这条回退路径。
+
+bellows 建网过程中可能重置 ASH 而不重新注册端点。此时保留内存中的 AF 表；新会话先成功发包就沿用原表，先注册则用新表替换。重新上电仍由主机注册。
+
+主机回归在模拟终端上扩展了四路 `0x0007` 服务端，验证 bellows 和 ember 分别写入并读回 `SwitchActions`（`0x0010`）。模型检查本地端点和 Profile，但不运行实板射频。实测时确认版本为 `0.2.0.0 build 8`，唤醒终端后逐路读取、写入不同值并重新读取，检查其他端点不受影响，最后恢复原值。若写入超时，先读回再决定是否重试。
+
 ## ZHA 恢复网络与协调器 IEEE 地址
 
 0.2.0 build 4 增加了 bellows 迁移时使用的可重写地址 token。build 3 在目标 IEEE 与板子当前地址不同时会触发 “Please upgrade your adapter firmware”。普通建网和使用本板原地址的测试不会触发这项检查。
 
-从 build 3 升级时先停用占用串口的主机程序，将应用写入偏移 `0x000000`，保留网络 NV 和板上出厂地址。ZHA 选择 **EZSP**，确认显示 `0.2.0.0 build 4` 后重试原操作。普通重启和离网保留恢复的 IEEE，显式工厂复位或清除地址 token 会恢复板上原地址。ZHA 执行备份恢复会重建目标网络；迁移时请让原协调器保持断开。
+从 build 3 升级时先停用占用串口的主机程序，将应用写入偏移 `0x000000`，保留网络 NV 和板上出厂地址。ZHA 选择 **EZSP**，确认显示 build 4 或更新版本后重试原操作。普通重启和离网保留恢复的 IEEE，显式工厂复位或清除地址 token 会恢复板上原地址。ZHA 执行备份恢复会重建目标网络；迁移时请让原协调器保持断开。
 
 ## 从 build 2 升级
 
@@ -75,10 +83,10 @@ ASH 保留独立的同步应答槽，另可缓存 20 帧异步回调（含正在
 
 ### 从 USB 更新协调器应用
 
-build 7 首次安装仍使用外部烧录器，将本板独立应用 BIN 写入偏移 `0x000000`，保留网络 NV。以后从已运行 build 7 或更新版本的板子升级，先停止占用串口的 ZHA/Z2M，在安装了 `bellows==1.3.0` 的 Python 环境执行以下命令，把端口和文件名换成实际值。
+首次安装或从 build 6 及更早版本升级，使用外部烧录器将本板独立应用 BIN 写入偏移 `0x000000`，保留网络 NV。已运行 build 7 或更新版本的板子可以通过 USB 升级。先备份协调器网络并停止占用串口的 ZHA/Z2M，在安装了 `bellows==1.3.0` 的 Python 环境执行以下命令，把端口和文件名换成实际值。
 
 ```sh
-python tools/usb-update.py COM5 b91-ezsp-v13-build7.bin
+python tools/usb-update.py COM5 b91-ezsp-v13-build8.bin
 ```
 
 工具经 EZSP customFrame 将镜像按 128 字节发送。固件只擦写非活动槽，检查板型标识、镜像长度和 Telink CRC，再更新启动标记并重启。若传输阶段断连，可重新运行同一命令。若恰在两个启动标记切换之间断电，两槽都可能保留有效标记，此时工具会拒绝擦写，应使用烧录器核对启动标记并恢复。CRC 用于检出传输或存储损坏，镜像来源及发布包 SHA-256 需单独核对。
